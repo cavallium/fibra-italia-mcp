@@ -18,6 +18,9 @@ from fibra_italia_mcp.cache import DiskCache
 from fibra_italia_mcp.models import DisambiguationCandidate, MunicipalityRef
 from fibra_italia_mcp.normalization import (
     SARDEGNA_PROV_SIGLE,
+    SARDEGNA_PROVINCE_NAMES,
+    bilingual_name_variants,
+    canonicalize_region_name,
     is_ascii_digits,
     normalize_istat_code,
     normalize_text,
@@ -36,20 +39,8 @@ MAX_XLSX_MEMBERS: int = 100
 
 _CADASTRAL_RE = re.compile(r"^[A-Za-z]\d{3}$")
 
-_SARDEGNA_HISTORIC_PROV_NAMES: frozenset[str] = frozenset(
-    {
-        "cagliari",
-        "carbonia iglesias",
-        "gallura nord est sardegna",
-        "medio campidano",
-        "nuoro",
-        "ogliastra",
-        "olbia tempio",
-        "oristano",
-        "sassari",
-        "sud sardegna",
-        "sulcis iglesiente",
-    }
+_CITY_ALIAS_PREPOSITIONS: frozenset[str] = frozenset(
+    {"di", "d", "de", "dei", "del", "della", "dell", "nell", "nella", "sul", "sulla"}
 )
 
 _REQUIRED_COLUMNS: frozenset[str] = frozenset(
@@ -183,11 +174,14 @@ def _parse_istat_xlsx(
         bilingual_idx = col_map.get("bilingual_name")
         max_idx = max(col_map.values())
 
-        for row in row_iter:
-            if not row:
+        for raw_row in row_iter:
+            if not raw_row:
                 continue
-            if len(row) <= max_idx:
-                row = tuple(row) + (None,) * (max_idx + 1 - len(row))
+            row = (
+                tuple(raw_row) + (None,) * (max_idx + 1 - len(raw_row))
+                if len(raw_row) <= max_idx
+                else raw_row
+            )
 
             raw_istat = _cell_to_str(row[col_map["codice_istat"]])
             comune = _cell_to_str(row[col_map["comune"]])
@@ -230,12 +224,35 @@ def _parse_istat_xlsx(
         wb.close()
 
 
+_TAA_PA_KEYS: frozenset[str] = frozenset({"pa bolzano", "pa trento"})
+
+
 def _regions_match(a: str, b: str) -> bool:
-    na = normalize_text(a)
-    nb = normalize_text(b)
-    if not na or not nb:
+    ca = canonicalize_region_name(a)
+    cb = canonicalize_region_name(b)
+    if not ca or not cb:
         return False
-    return na == nb or na.startswith(nb) or nb.startswith(na)
+    if ca == cb or ca.startswith(cb) or cb.startswith(ca):
+        return True
+    return (ca == "trentino alto adige" and cb in _TAA_PA_KEYS) or (
+        cb == "trentino alto adige" and ca in _TAA_PA_KEYS
+    )
+
+
+def _strip_city_prepositions(norm_name: str) -> str:
+    """Strip common Italian prepositions from a normalized municipality name for fallback lookup."""
+    kept = [tok for tok in norm_name.split() if tok not in _CITY_ALIAS_PREPOSITIONS]
+    return " ".join(kept)
+
+
+def _append_unique_ref(
+    index: dict[str, list[MunicipalityRef]], key: str, ref: MunicipalityRef
+) -> None:
+    if not key:
+        return
+    entries = index.setdefault(key, [])
+    if ref not in entries:
+        entries.append(ref)
 
 
 def _to_candidate(ref: MunicipalityRef) -> DisambiguationCandidate:
@@ -253,11 +270,7 @@ def _provincia_matches(candidate: MunicipalityRef, prov_upper: str, prov_norm: s
     """Match provincia sigla, full normalized name, or any bilingual '/'-split segment."""
     if candidate.sigla_provincia.upper() == prov_upper:
         return True
-    if normalize_text(candidate.provincia) == prov_norm:
-        return True
-    if "/" in candidate.provincia:
-        return prov_norm in [normalize_text(p) for p in candidate.provincia.split("/")]
-    return False
+    return prov_norm in bilingual_name_variants(candidate.provincia)
 
 
 def _filter_by_provincia(
@@ -273,7 +286,7 @@ def _filter_by_provincia(
     if strict_matches:
         return strict_matches
 
-    if prov_upper in SARDEGNA_PROV_SIGLE or prov_norm in _SARDEGNA_HISTORIC_PROV_NAMES:
+    if prov_upper in SARDEGNA_PROV_SIGLE or prov_norm in SARDEGNA_PROVINCE_NAMES:
         sardegna_matches = [
             c
             for c in candidates
@@ -299,15 +312,16 @@ class IstatRepository:
         self._loaded_digest: bytes | None = None
         self._loaded_mtime_size: tuple[float, int] | None = None
         self._loaded_expires_at: float = 0.0
-        self._pending_parsed: (
-            tuple[bytes, tuple[list[MunicipalityRef], list[tuple[str, MunicipalityRef]]]] | None
-        ) = None
         self._by_istat: dict[str, MunicipalityRef] = {}
         self._by_catastale: dict[str, MunicipalityRef] = {}
         self._by_name: dict[str, list[MunicipalityRef]] = {}
         self._by_bilingual: dict[str, list[MunicipalityRef]] = {}
+        self._by_compact: dict[str, list[MunicipalityRef]] = {}
+        self._by_alias: dict[str, list[MunicipalityRef]] = {}
 
-    async def _fetch_raw_xlsx(self) -> bytes:
+    async def _fetch_raw_xlsx(
+        self,
+    ) -> tuple[bytes, tuple[list[MunicipalityRef], list[tuple[str, MunicipalityRef]]]]:
         raw = await fetch_bytes_limited(
             self._client,
             "GET",
@@ -316,8 +330,7 @@ class IstatRepository:
         )
         # Validate archive safety and workbook schema once in worker thread before persisting
         parsed = await asyncio.to_thread(_parse_istat_xlsx, raw, validate=True)
-        self._pending_parsed = (raw, parsed)
-        return raw
+        return raw, parsed
 
     def _apply_parsed_index(
         self,
@@ -330,6 +343,8 @@ class IstatRepository:
         by_catastale: dict[str, MunicipalityRef] = {}
         by_name: dict[str, list[MunicipalityRef]] = {}
         by_bilingual: dict[str, list[MunicipalityRef]] = {}
+        by_compact: dict[str, list[MunicipalityRef]] = {}
+        by_alias: dict[str, list[MunicipalityRef]] = {}
 
         for ref in municipalities:
             by_istat[ref.codice_istat] = ref
@@ -338,25 +353,21 @@ class IstatRepository:
             norm_name = normalize_text(ref.comune)
             if norm_name:
                 by_name.setdefault(norm_name, []).append(ref)
+                _append_unique_ref(by_compact, norm_name.replace(" ", ""), ref)
+                _append_unique_ref(by_alias, _strip_city_prepositions(norm_name), ref)
 
         for bilingual_raw, ref in bilingual_entries:
-            full_norm = normalize_text(bilingual_raw)
-            if full_norm:
-                entries = by_bilingual.setdefault(full_norm, [])
-                if ref not in entries:
-                    entries.append(ref)
-            if "/" in bilingual_raw:
-                for part in bilingual_raw.split("/"):
-                    part_norm = normalize_text(part)
-                    if part_norm:
-                        entries = by_bilingual.setdefault(part_norm, [])
-                        if ref not in entries:
-                            entries.append(ref)
+            for variant in bilingual_name_variants(bilingual_raw):
+                _append_unique_ref(by_bilingual, variant, ref)
+                _append_unique_ref(by_compact, variant.replace(" ", ""), ref)
+                _append_unique_ref(by_alias, _strip_city_prepositions(variant), ref)
 
         self._by_istat = by_istat
         self._by_catastale = by_catastale
         self._by_name = by_name
         self._by_bilingual = by_bilingual
+        self._by_compact = by_compact
+        self._by_alias = by_alias
         self._loaded_digest = digest
 
     async def ensure_loaded(self) -> list[str]:
@@ -366,17 +377,24 @@ class IstatRepository:
             if current_stat == self._loaded_mtime_size:
                 return []
 
+        fetched: list[
+            tuple[bytes, tuple[list[MunicipalityRef], list[tuple[str, MunicipalityRef]]]]
+        ] = []
+
+        async def _fetch_and_capture() -> bytes:
+            raw, parsed_payload = await self._fetch_raw_xlsx()
+            fetched.append((raw, parsed_payload))
+            return raw
+
         raw_bytes, is_stale, stale_age = await self._cache.get_or_fetch(
             ISTAT_CACHE_KEY,
             ISTAT_TTL_SECONDS,
-            self._fetch_raw_xlsx,
+            _fetch_and_capture,
         )
         digest = hashlib.sha256(raw_bytes).digest()
         if self._loaded_digest != digest:
-            pending = self._pending_parsed
-            if pending is not None and pending[0] is raw_bytes:
-                parsed = pending[1]
-                self._pending_parsed = None
+            if fetched and fetched[0][0] is raw_bytes:
+                parsed = fetched[0][1]
             else:
                 parsed = await asyncio.to_thread(_parse_istat_xlsx, raw_bytes, validate=True)
             self._apply_parsed_index(parsed, digest)
@@ -400,6 +418,22 @@ class IstatRepository:
             )
         return caveats
 
+    def _lookup_name_candidates(self, norm_name: str) -> list[MunicipalityRef]:
+        """Look up candidates: exact -> bilingual -> compact -> preposition-stripped."""
+        exact = self._by_name.get(norm_name)
+        if exact:
+            return exact
+        bilingual = self._by_bilingual.get(norm_name)
+        if bilingual:
+            return bilingual
+        compact = self._by_compact.get(norm_name.replace(" ", ""))
+        if compact:
+            return compact
+        alias_key = _strip_city_prepositions(norm_name)
+        if alias_key:
+            return self._by_alias.get(alias_key) or []
+        return []
+
     async def get_by_istat(self, code: str | int) -> MunicipalityRef | None:
         """Look up a municipality directly by its 4-to-6 digit ISTAT code."""
         await self.ensure_loaded()
@@ -420,7 +454,7 @@ class IstatRepository:
         if not norm_name or not regione.strip():
             return None
 
-        candidates = self._by_name.get(norm_name) or self._by_bilingual.get(norm_name) or []
+        candidates = self._lookup_name_candidates(norm_name)
         matches = [c for c in candidates if _regions_match(c.regione, regione)]
         if len(matches) == 1:
             return matches[0]
@@ -447,9 +481,9 @@ class IstatRepository:
             ref = self._by_catastale.get(raw.upper())
             return ref, [], caveats
 
-        # 3. Exact normalized Italian name with bilingual fallback
+        # 3. Exact normalized Italian name with bilingual, compact, and alias fallbacks
         norm_name = normalize_text(raw)
-        candidates = self._by_name.get(norm_name) or self._by_bilingual.get(norm_name) or []
+        candidates = self._lookup_name_candidates(norm_name)
         if not candidates:
             caveats.append(
                 f"Municipality '{raw}' was not found in ISTAT anagrafica. "

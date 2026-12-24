@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import sys
 from collections.abc import AsyncIterator
 
 import httpx
@@ -12,6 +13,7 @@ import respx
 
 from fibra_italia_mcp import __main__ as main_mod
 from fibra_italia_mcp import sources as sources_mod
+from fibra_italia_mcp.normalization import is_env_truthy
 from fibra_italia_mcp.sources import (
     ARUBA_CONCURRENCY_LIMIT,
     ResponseTooLargeError,
@@ -19,7 +21,6 @@ from fibra_italia_mcp.sources import (
     create_stateless_client,
     fetch_bytes_limited,
     get_aruba_semaphore,
-    is_env_truthy,
 )
 
 
@@ -176,11 +177,23 @@ class TestFetchBytesLimited:
 
         assert recorded_chunk_sizes == [65536]
 
+    async def test_rejects_negative_max_bytes(self) -> None:
+        """R3A-11: fetch_bytes_limited must reject negative max_bytes immediately."""
+        async with create_stateless_client() as client:
+            with pytest.raises(ValueError, match="max_bytes must be >= 0"):
+                await fetch_bytes_limited(
+                    client,
+                    "GET",
+                    "https://limit.example.test/neg",
+                    max_bytes=-1,
+                )
+
 
 class TestArubaSemaphoreAndEnvHelpers:
     def test_no_import_time_aruba_semaphore_global(self) -> None:
         assert ARUBA_CONCURRENCY_LIMIT == 2
         assert not hasattr(sources_mod, "ARUBA_SEMAPHORE")
+        assert not hasattr(sources_mod, "is_env_truthy")
 
     async def test_get_aruba_semaphore_returns_loop_bound_instance(self) -> None:
         sem1 = get_aruba_semaphore()
@@ -234,10 +247,25 @@ class TestArubaSemaphoreAndEnvHelpers:
     def test_configure_stderr_logging_uses_env_truthy(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        monkeypatch.setenv("FIBRA_ITALIA_DEBUG", "true")
-        main_mod.configure_stderr_logging()
-        assert logging.getLogger().level == logging.DEBUG
+        root = logging.getLogger()
+        orig_handlers = root.handlers[:]
+        orig_level = root.level
+        try:
+            monkeypatch.setenv("FIBRA_ITALIA_DEBUG", "true")
+            main_mod.configure_stderr_logging()
+            assert root.level == logging.DEBUG
+            assert any(
+                isinstance(h, logging.StreamHandler) and h.stream is sys.stderr
+                for h in root.handlers
+            )
 
-        monkeypatch.setenv("FIBRA_ITALIA_DEBUG", "0")
-        main_mod.configure_stderr_logging()
-        assert logging.getLogger().level == logging.WARNING
+            monkeypatch.setenv("FIBRA_ITALIA_DEBUG", "0")
+            main_mod.configure_stderr_logging()
+            assert root.level == logging.WARNING
+            assert any(
+                isinstance(h, logging.StreamHandler) and h.stream is sys.stderr
+                for h in root.handlers
+            )
+        finally:
+            root.handlers[:] = orig_handlers
+            root.setLevel(orig_level)

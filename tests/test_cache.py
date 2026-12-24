@@ -13,14 +13,34 @@ from fibra_italia_mcp.cache import DiskCache, TTLLRUCache
 from fibra_italia_mcp.models import CivicSourceResult
 
 
+async def _wait_for_waiters(
+    cache: DiskCache,
+    key: str,
+    expected: int,
+    *,
+    timeout: float = 2.0,
+) -> None:
+    """Deterministically poll until the loop-local in-flight entry reaches expected waiters."""
+
+    async def _poll() -> None:
+        while True:
+            entry = cache._get_loop_inflight().get(key)
+            if entry is not None and entry.waiters == expected:
+                return
+            await asyncio.sleep(0)
+
+    await asyncio.wait_for(_poll(), timeout=timeout)
+
+
 class TestDiskCache:
     def test_creates_dir_with_0700_mode(self, tmp_path: Path) -> None:
         cache_dir = tmp_path / "fibra-cache"
         cache = DiskCache(cache_dir=cache_dir)
-        cache.put("test.txt", b"hello")
+        written = cache.put("test.txt", b"hello")
 
         mode = stat.S_IMODE(cache_dir.stat().st_mode)
         assert mode == 0o700
+        assert stat.S_IMODE(written.stat().st_mode) == 0o600
 
     def test_default_dir_respects_env_vars(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -177,8 +197,7 @@ class TestDiskCache:
             for _ in range(5)
         ]
         await started.wait()
-        # Give other tasks a chance to queue on the lock
-        await asyncio.sleep(0.02)
+        await _wait_for_waiters(cache, "shared.bin", 5)
         assert calls == 1
         release.set()
 
@@ -186,7 +205,7 @@ class TestDiskCache:
         assert calls == 1
         assert all(r == (b"coalesced-data", False, 0.0) for r in results)
         # In-flight registry must be empty after all waiters exit
-        assert len(cache._inflight) == 0
+        assert len(cache._get_loop_inflight()) == 0
 
     async def test_single_flight_coalesces_concurrent_errors_without_retrying_per_waiter(
         self, tmp_path: Path
@@ -208,14 +227,14 @@ class TestDiskCache:
             for _ in range(5)
         ]
         await started.wait()
-        await asyncio.sleep(0.02)
+        await _wait_for_waiters(cache, "err.bin", 5)
         assert calls == 1
         release.set()
 
         outcomes = await asyncio.gather(*tasks, return_exceptions=True)
         assert calls == 1
         assert all(isinstance(o, RuntimeError) and "upstream 503" in str(o) for o in outcomes)
-        assert len(cache._inflight) == 0
+        assert len(cache._get_loop_inflight()) == 0
 
         # Subsequent call after failure starts a fresh fetch
         async def recovery_fetcher() -> bytes:
@@ -242,7 +261,7 @@ class TestDiskCache:
         t1 = asyncio.create_task(cache.get_or_fetch("cancel.bin", 60.0, slow_fetcher))
         t2 = asyncio.create_task(cache.get_or_fetch("cancel.bin", 60.0, slow_fetcher))
         await started.wait()
-        await asyncio.sleep(0.02)
+        await _wait_for_waiters(cache, "cancel.bin", 2)
 
         t1.cancel()
         with pytest.raises(asyncio.CancelledError):
@@ -250,7 +269,163 @@ class TestDiskCache:
 
         release.set()
         assert await t2 == (b"survived", False, 0.0)
-        assert len(cache._inflight) == 0
+        assert len(cache._get_loop_inflight()) == 0
+
+    async def test_single_flight_all_waiters_cancelled_cleans_up_and_recovers(
+        self, tmp_path: Path
+    ) -> None:
+        cache = DiskCache(cache_dir=tmp_path)
+        started = asyncio.Event()
+        release = asyncio.Event()
+        cancelled_fetch = asyncio.Event()
+
+        async def slow_fetcher() -> bytes:
+            started.set()
+            try:
+                await release.wait()
+            except asyncio.CancelledError:
+                cancelled_fetch.set()
+                raise
+            return b"never"
+
+        t1 = asyncio.create_task(cache.get_or_fetch("allcancel.bin", 60.0, slow_fetcher))
+        t2 = asyncio.create_task(cache.get_or_fetch("allcancel.bin", 60.0, slow_fetcher))
+        await started.wait()
+        await _wait_for_waiters(cache, "allcancel.bin", 2)
+
+        t1.cancel()
+        t2.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await t1
+        with pytest.raises(asyncio.CancelledError):
+            await t2
+
+        await asyncio.wait_for(cancelled_fetch.wait(), timeout=2.0)
+        assert len(cache._get_loop_inflight()) == 0
+
+        async def fresh_fetcher() -> bytes:
+            return b"fresh-after-cancel"
+
+        assert await cache.get_or_fetch("allcancel.bin", 60.0, fresh_fetcher) == (
+            b"fresh-after-cancel",
+            False,
+            0.0,
+        )
+
+    def test_inflight_isolated_per_event_loop(self, tmp_path: Path) -> None:
+        """R3A-1: _inflight map is scoped per running event loop via WeakKeyDictionary."""
+        cache = DiskCache(cache_dir=tmp_path)
+
+        async def _check_loop_inflight(payload: bytes) -> tuple[bytes, bool, float]:
+            async def fetcher() -> bytes:
+                return payload
+
+            return await cache.get_or_fetch("loop_key.bin", 0.0, fetcher)
+
+        res1 = asyncio.run(_check_loop_inflight(b"loop-1"))
+        res2 = asyncio.run(_check_loop_inflight(b"loop-2"))
+        assert res1 == (b"loop-1", False, 0.0)
+        assert res2 == (b"loop-2", False, 0.0)
+
+        # Even if a foreign loop left a live entry in its own loop map, a new loop is unaffected
+        foreign_loop = asyncio.new_event_loop()
+        try:
+            started = False
+
+            async def _leave_entry() -> None:
+                nonlocal started
+                started = True
+                inflight = cache._get_loop_inflight()
+                # Create a pending task in foreign_loop without cancelling it yet
+                fut: asyncio.Future[tuple[bytes, bool, float]] = foreign_loop.create_future()
+                task = foreign_loop.create_task(asyncio.sleep(10))
+                inflight["poison.bin"] = type("_Stub", (), {"task": task, "waiters": 1})()  # type: ignore[assignment]
+                del fut
+
+            foreign_loop.run_until_complete(_leave_entry())
+            assert started
+
+            async def _fetch_in_new_loop() -> tuple[bytes, bool, float]:
+                async def fetcher() -> bytes:
+                    return b"clean-new-loop"
+
+                return await cache.get_or_fetch("poison.bin", 60.0, fetcher)
+
+            assert asyncio.run(_fetch_in_new_loop()) == (b"clean-new-loop", False, 0.0)
+        finally:
+            for pending in asyncio.all_tasks(foreign_loop):
+                pending.cancel()
+            foreign_loop.run_until_complete(
+                asyncio.gather(*asyncio.all_tasks(foreign_loop), return_exceptions=True)
+            )
+            foreign_loop.close()
+
+    def test_ensure_dir_and_put_work_without_posix_geteuid(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """R3A-2: Windows has no os.geteuid(); DiskCache must skip POSIX uid/chmod hardening."""
+        monkeypatch.setattr(os, "geteuid", None, raising=False)
+        cache_dir = tmp_path / "win-cache"
+        cache_dir.mkdir()
+        cache = DiskCache(cache_dir=cache_dir)
+        written = cache.put("win.bin", b"windows-ok")
+        assert written.read_bytes() == b"windows-ok"
+
+    async def test_unreadable_or_obstructed_cache_dir_degrades_gracefully(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """R3A-9: get/get_mtime_and_size catch OSError and degrade to live fetch."""
+        obstructed = tmp_path / "not-a-dir"
+        obstructed.write_bytes(b"blocker")
+        cache = DiskCache(cache_dir=obstructed)
+
+        with caplog.at_level("WARNING"):
+            assert cache.get("item.bin", 60.0) is None
+            assert cache.get_mtime_and_size("item.bin") is None
+
+        async def fetcher() -> bytes:
+            return b"live-fallback"
+
+        with caplog.at_level("WARNING"):
+            result = await cache.get_or_fetch("item.bin", 60.0, fetcher)
+        assert result == (b"live-fallback", False, 0.0)
+        assert any(
+            "cache miss" in rec.message or "persist" in rec.message for rec in caplog.records
+        )
+
+        # Also test permission-denied directory when not running as root
+        geteuid = getattr(os, "geteuid", None)
+        if geteuid is not None and geteuid() != 0:
+            locked_dir = tmp_path / "locked-cache"
+            locked_dir.mkdir(mode=0o700)
+            locked_cache = DiskCache(cache_dir=locked_dir)
+            locked_cache.put("locked.bin", b"secret")
+            os.chmod(locked_dir, 0o000)
+            try:
+                assert locked_cache.get("locked.bin", 60.0) is None
+                assert locked_cache.get_mtime_and_size("locked.bin") is None
+                assert await locked_cache.get_or_fetch("locked.bin", 60.0, fetcher) == (
+                    b"live-fallback",
+                    False,
+                    0.0,
+                )
+            finally:
+                os.chmod(locked_dir, 0o700)
+
+    def test_put_unlinks_temp_file_on_write_error(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        cache = DiskCache(cache_dir=tmp_path)
+
+        def fail_replace(src: object, dst: object) -> None:
+            del src, dst
+            raise OSError("disk full")
+
+        monkeypatch.setattr(os, "replace", fail_replace)
+        with pytest.raises(OSError, match="disk full"):
+            cache.put("fail.bin", b"abc")
+
+        assert list(tmp_path.iterdir()) == []
 
     async def test_get_or_fetch_returns_fresh_bytes_when_disk_put_fails(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
@@ -329,6 +504,16 @@ class TestTTLLRUCache:
         assert cache.get("nf_key") == _DummyResult("not_found", 2)
         assert cache.get("err_key") is None
         assert cache.get("skip_key") is None
+
+    def test_set_if_cacheable_mapping_path(self) -> None:
+        cache: TTLLRUCache[str, dict[str, object]] = TTLLRUCache(maxsize=10, ttl_seconds=60.0)
+        assert cache.set_if_cacheable("ok_map", {"status": "ok", "v": 1}) is True
+        assert cache.set_if_cacheable("nf_map", {"status": "not_found"}) is True
+        assert cache.set_if_cacheable("err_map", {"status": "error"}) is False
+        assert cache.set_if_cacheable("empty_map", {}) is False
+        assert cache.get("ok_map") == {"status": "ok", "v": 1}
+        assert cache.get("err_map") is None
+        assert cache.get("empty_map") is None
 
     @pytest.mark.parametrize("bad_ttl", [0.0, -5.0])
     def test_set_rejects_non_positive_ttl(self, bad_ttl: float) -> None:

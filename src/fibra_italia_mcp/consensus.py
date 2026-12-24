@@ -292,6 +292,11 @@ def compute_consensus(
         queried = [src for src in (live, grid, pnrr) if src.status != "skipped"]
         if queried and all(src.status == "error" for src in queried):
             caveats.append("All queried coverage sources failed or timed out.")
+        elif any(src.status == "ok" for src in queried):
+            caveats.append(
+                "One or more sources matched the address but returned inconclusive FTTH "
+                "availability."
+            )
         else:
             caveats.append("No source matched the address.")
 

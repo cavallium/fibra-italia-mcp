@@ -1,9 +1,12 @@
-"""Shared pytest fixtures and live-test guard for fibra-italia-mcp."""
+"""Shared pytest fixtures, canonical municipality refs, and live-test guard."""
 
 from __future__ import annotations
 
+import json
 import os
+import time
 from collections.abc import Iterable
+from pathlib import Path
 
 import pytest
 
@@ -47,49 +50,120 @@ def make_municipality(
     )
 
 
+def age_file(path: Path, seconds: float) -> None:
+    """Backdate a file's atime/mtime by the given number of seconds."""
+    old = time.time() - seconds
+    os.utime(path, (old, old))
+
+
+MILANO_REF: MunicipalityRef = make_municipality(
+    codice_istat="015146",
+    comune="Milano",
+    provincia="Milano",
+    sigla_provincia="MI",
+    regione="Lombardia",
+    codice_regione="03",
+    codice_catastale="F205",
+)
+
+ROMA_REF: MunicipalityRef = make_municipality(
+    codice_istat="058091",
+    comune="Roma",
+    provincia="Roma",
+    sigla_provincia="RM",
+    regione="Lazio",
+    codice_regione="12",
+    codice_catastale="H501",
+)
+
+ZOGNO_REF: MunicipalityRef = make_municipality(
+    codice_istat="016246",
+    comune="Zogno",
+    provincia="Bergamo",
+    sigla_provincia="BG",
+    regione="Lombardia",
+    codice_regione="03",
+    codice_catastale="M184",
+)
+
+OLBIA_REF: MunicipalityRef = make_municipality(
+    codice_istat="113017",
+    comune="Olbia",
+    provincia="Gallura Nord-Est Sardegna",
+    sigla_provincia="OT",
+    regione="Sardegna",
+    codice_regione="20",
+    codice_catastale="G015",
+)
+
+FIRENZE_REF: MunicipalityRef = make_municipality(
+    codice_istat="048017",
+    comune="Firenze",
+    provincia="Firenze",
+    sigla_provincia="FI",
+    regione="Toscana",
+    codice_regione="09",
+    codice_catastale="D612",
+)
+
+BOLZANO_REF: MunicipalityRef = make_municipality(
+    codice_istat="021008",
+    comune="Bolzano/Bozen",
+    provincia="Bolzano/Bozen",
+    sigla_provincia="BZ",
+    regione="Trentino-Alto Adige/Südtirol",
+    codice_regione="04",
+    codice_catastale="A952",
+)
+
+AOSTA_REF: MunicipalityRef = make_municipality(
+    codice_istat="007003",
+    comune="Aosta",
+    provincia="Valle d'Aosta/Vallée d'Aoste",
+    sigla_provincia="AO",
+    regione="Valle d'Aosta/Vallée d'Aoste",
+    codice_regione="02",
+    codice_catastale="A326",
+)
+
+
 @pytest.fixture
 def milano_ref() -> MunicipalityRef:
-    return make_municipality(
-        codice_istat="015146",
-        comune="Milano",
-        provincia="Milano",
-        sigla_provincia="MI",
-        regione="Lombardia",
-        codice_regione="03",
-        codice_catastale="F205",
-    )
+    return MILANO_REF.model_copy(deep=True)
+
+
+@pytest.fixture
+def roma_ref() -> MunicipalityRef:
+    return ROMA_REF.model_copy(deep=True)
 
 
 @pytest.fixture
 def zogno_ref() -> MunicipalityRef:
-    return make_municipality(
-        codice_istat="016246",
-        comune="Zogno",
-        provincia="Bergamo",
-        sigla_provincia="BG",
-        regione="Lombardia",
-        codice_regione="03",
-        codice_catastale="M184",
-    )
+    return ZOGNO_REF.model_copy(deep=True)
 
 
 @pytest.fixture
 def olbia_ref() -> MunicipalityRef:
-    return make_municipality(
-        codice_istat="113017",
-        comune="Olbia",
-        provincia="Gallura Nord-Est Sardegna",
-        sigla_provincia="OT",
-        regione="Sardegna",
-        codice_regione="20",
-        codice_catastale="G015",
-    )
+    return OLBIA_REF.model_copy(deep=True)
+
+
+@pytest.fixture
+def firenze_ref() -> MunicipalityRef:
+    return FIRENZE_REF.model_copy(deep=True)
+
+
+@pytest.fixture
+def bolzano_ref() -> MunicipalityRef:
+    return BOLZANO_REF.model_copy(deep=True)
+
+
+@pytest.fixture
+def aosta_ref() -> MunicipalityRef:
+    return AOSTA_REF.model_copy(deep=True)
 
 
 def extract_tool_payload(call_result: object) -> dict:
     """Extract JSON dict payload from MCP CallToolResult across mcp 1.x/2.x."""
-    import json
-
     structured = getattr(call_result, "structured_content", None)
     if isinstance(structured, dict):
         return structured

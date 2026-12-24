@@ -12,17 +12,20 @@ from fibra_italia_mcp import consensus
 from fibra_italia_mcp.consensus import compute_consensus
 from fibra_italia_mcp.models import CivicSourceResult, Coordinates, FtthStatus, Technology
 
+_UNSET: object = object()
+
 
 def _make_live(
     ftth_status: FtthStatus,
     *,
     best_technology: Technology | None = None,
     wholesalers: list[str] | None = None,
-    max_download_mbps: float | None = None,
-    max_upload_mbps: float | None = None,
+    max_download_mbps: float | object | None = _UNSET,
+    max_upload_mbps: float | object | None = _UNSET,
     estimated_download_mbps: float | None = None,
     estimated_upload_mbps: float | None = None,
     egon_id: str | None = "380100004404475",
+    status: str | None = None,
 ) -> CivicSourceResult:
     if ftth_status == "available":
         tech: Technology = best_technology or "FTTH"
@@ -33,8 +36,12 @@ def _make_live(
             ftth_status="available",
             best_technology=tech,
             wholesalers=["Open Fiber"] if wholesalers is None else wholesalers,
-            max_download_mbps=2500.0 if max_download_mbps is None else max_download_mbps,
-            max_upload_mbps=1000.0 if max_upload_mbps is None else max_upload_mbps,
+            max_download_mbps=(
+                2500.0 if max_download_mbps is _UNSET else max_download_mbps  # type: ignore[arg-type]
+            ),
+            max_upload_mbps=(
+                1000.0 if max_upload_mbps is _UNSET else max_upload_mbps  # type: ignore[arg-type]
+            ),
             egon_id=egon_id,
         )
     if ftth_status == "unavailable":
@@ -48,11 +55,11 @@ def _make_live(
             wholesalers=[],
             max_download_mbps=(
                 (200.0 if tech == "FTTC" else None)
-                if max_download_mbps is None
-                else max_download_mbps
+                if max_download_mbps is _UNSET
+                else max_download_mbps  # type: ignore[arg-type]
             ),
             max_upload_mbps=(
-                (20.0 if tech == "FTTC" else None) if max_upload_mbps is None else max_upload_mbps
+                (20.0 if tech == "FTTC" else None) if max_upload_mbps is _UNSET else max_upload_mbps  # type: ignore[arg-type]
             ),
             estimated_download_mbps=estimated_download_mbps,
             estimated_upload_mbps=estimated_upload_mbps,
@@ -61,9 +68,10 @@ def _make_live(
     return CivicSourceResult(
         source="aruba_live",
         source_kind="live_commercial",
-        status="skipped",
+        status=status or "skipped",  # type: ignore[arg-type]
         ftth_status="unknown",
-        best_technology="UNKNOWN",
+        best_technology=best_technology or "UNKNOWN",
+        egon_id=egon_id if status == "ok" else None,
     )
 
 
@@ -72,8 +80,8 @@ def _make_grid(
     *,
     best_technology: Technology | None = None,
     wholesalers: list[str] | None = None,
-    max_download_mbps: float | None = None,
-    max_upload_mbps: float | None = None,
+    max_download_mbps: float | object | None = _UNSET,
+    max_upload_mbps: float | object | None = _UNSET,
     secondary_non_ftth_tech: str | None = None,
     status: str | None = None,
 ) -> CivicSourceResult:
@@ -89,8 +97,12 @@ def _make_grid(
             ftth_status="available",
             best_technology=best_technology or "FTTH",
             wholesalers=["FiberCop", "Open Fiber"] if wholesalers is None else wholesalers,
-            max_download_mbps=1000.0 if max_download_mbps is None else max_download_mbps,
-            max_upload_mbps=max_upload_mbps,
+            max_download_mbps=(
+                1000.0 if max_download_mbps is _UNSET else max_download_mbps  # type: ignore[arg-type]
+            ),
+            max_upload_mbps=(
+                None if max_upload_mbps is _UNSET else max_upload_mbps  # type: ignore[arg-type]
+            ),
             grid_20m_id="GRID_20M_1",
             coordinates=Coordinates(lat=45.4642, lon=9.1900),
             details=details,
@@ -106,10 +118,12 @@ def _make_grid(
             wholesalers=[],
             max_download_mbps=(
                 (150.0 if tech == "FTTC" else 30.0 if tech == "FWA" else None)
-                if max_download_mbps is None
-                else max_download_mbps
+                if max_download_mbps is _UNSET
+                else max_download_mbps  # type: ignore[arg-type]
             ),
-            max_upload_mbps=max_upload_mbps,
+            max_upload_mbps=(
+                None if max_upload_mbps is _UNSET else max_upload_mbps  # type: ignore[arg-type]
+            ),
             grid_20m_id="GRID_20M_1",
             coordinates=Coordinates(lat=45.4642, lon=9.1900),
             details=details,
@@ -373,7 +387,6 @@ class TestConsensusInvariants:
         # Live has FTTH download=2500, upload=None; pnrr has download=1000, upload=500.
         # Verdict must bind BOTH download and upload to live (2500, None), never (2500, 500)!
         live = _make_live("available", max_download_mbps=2500.0, max_upload_mbps=None)
-        live = live.model_copy(update={"max_upload_mbps": None})
         grid = _make_grid("available", max_download_mbps=1000.0, max_upload_mbps=300.0)
         pnrr = _make_pnrr("available", max_download_mbps=1000.0, max_upload_mbps=500.0)
 
@@ -491,6 +504,19 @@ class TestConsensusInvariants:
         nf_pnrr = _make_pnrr("unknown")
         v_not_found = compute_consensus(skip_live, nf_grid, nf_pnrr)
         assert v_not_found.caveats == ["No source matched the address."]
+
+        # R3A-8: Source matched address (status="ok", egon_id populated) with inconclusive FTTH
+        ok_inconclusive_live = _make_live(
+            "unknown",
+            status="ok",
+            egon_id="380100004404475",
+        )
+        v_inconclusive = compute_consensus(ok_inconclusive_live, nf_grid, nf_pnrr)
+        assert v_inconclusive.ftth_available == "unknown"
+        assert v_inconclusive.egon_id == "380100004404475"
+        assert v_inconclusive.caveats == [
+            "One or more sources matched the address but returned inconclusive FTTH availability."
+        ]
 
 
 class TestConsensusZeroVendorLiterals:

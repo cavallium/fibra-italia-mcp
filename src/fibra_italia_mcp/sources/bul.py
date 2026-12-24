@@ -5,6 +5,8 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import time
+from collections import OrderedDict
 from typing import Any
 
 import httpx
@@ -12,6 +14,8 @@ import httpx
 from fibra_italia_mcp.cache import DiskCache
 from fibra_italia_mcp.models import BulMunicipalStats, MunicipalityRef
 from fibra_italia_mcp.normalization import (
+    bilingual_name_variants,
+    canonicalize_region_name,
     is_ascii_digits,
     normalize_iso_date,
     normalize_text,
@@ -27,51 +31,36 @@ BUL_CITY_URL: str = f"{BUL_BASE_URL}/city/{{city_id}}"
 
 BUL_REGIONS_CACHE_KEY: str = "bul_regions.json"
 BUL_TTL_SECONDS: float = 24 * 3600.0
+_RESOLVED_CITY_IDS_MAXSIZE: int = 512
 
-_VALLE_DAOSTA_ALIASES: frozenset[str] = frozenset(
-    {"val d aosta", "valle d aosta", "vallee d aoste"}
+_PLACEHOLDER_SENTINELS: frozenset[str] = frozenset(
+    {"-", "--", "\u2014", "\u2013", "n/a", "na", "null", "none"}
 )
-_PA_BOLZANO_ALIASES: frozenset[str] = frozenset(
-    {
-        "pa bolzano",
-        "p a bolzano",
-        "provincia autonoma di bolzano",
-        "provincia autonoma bolzano",
-        "bolzano",
-        "bozen",
-        "alto adige",
-        "sudtirol",
-    }
-)
-_PA_TRENTO_ALIASES: frozenset[str] = frozenset(
-    {
-        "pa trento",
-        "p a trento",
-        "provincia autonoma di trento",
-        "provincia autonoma trento",
-        "trento",
-        "trentino",
-    }
-)
+_STATUS_KEYS: tuple[str, ...] = ("status", "stato", "state", "label", "value", "name")
 
 
 def _clean_str(value: Any) -> str | None:
-    """Extract a non-empty stripped string only from scalar non-bool values."""
+    """Extract a non-empty stripped string only from scalar non-bool non-sentinel values."""
     if value is None or isinstance(value, bool):
         return None
     if not isinstance(value, (str, int, float)):
         return None
     s = str(value).strip()
-    return s if s else None
+    if not s or s.lower() in _PLACEHOLDER_SENTINELS:
+        return None
+    return s
 
 
-def _clean_status(value: Any) -> str | None:
-    """Extract status label from either a scalar or a nested dict status object."""
+def _clean_status(value: Any, *, _depth: int = 0) -> str | None:
+    """Extract status label from a scalar or recursively nested dict status object."""
+    if _depth > 4:
+        return None
     if isinstance(value, dict):
-        for key in ("label", "name", "value", "status", "state", "stato"):
-            cleaned = _clean_str(value.get(key))
-            if cleaned is not None:
-                return cleaned
+        for key in _STATUS_KEYS:
+            if key in value:
+                cleaned = _clean_status(value[key], _depth=_depth + 1)
+                if cleaned is not None:
+                    return cleaned
         return None
     return _clean_str(value)
 
@@ -80,50 +69,58 @@ def _clean_date(value: Any) -> str | None:
     raw = _clean_str(value)
     if raw is None:
         return None
-    return normalize_iso_date(raw, prefer_day_first=True)
+    # Live BUL payloads emit US .NET month-first dates ('M/D/YYYY 12:00:00 AM')
+    return normalize_iso_date(raw, prefer_day_first=False)
 
 
-def _name_variants(name: str) -> set[str]:
-    variants: set[str] = set()
-    full = normalize_text(name)
-    if full:
-        variants.add(full)
-    if "/" in name:
-        for part in name.split("/"):
-            part_norm = normalize_text(part)
-            if part_norm:
-                variants.add(part_norm)
-    return variants
+def _autonomous_province_role(municipality: MunicipalityRef) -> str | None:
+    """Return 'pa bolzano' or 'pa trento' for Trentino-Alto Adige autonomous provinces."""
+    sigla = municipality.sigla_provincia.strip().upper()
+    if sigla == "BZ":
+        return "pa bolzano"
+    if sigla == "TN":
+        return "pa trento"
+    canon_reg = canonicalize_region_name(municipality.regione)
+    if municipality.codice_regione != "04" and canon_reg not in {
+        "trentino alto adige",
+        "pa bolzano",
+        "pa trento",
+    }:
+        return None
+    prov_norm = normalize_text(municipality.provincia)
+    if "bolzano" in prov_norm or "bozen" in prov_norm:
+        return "pa bolzano"
+    if "trento" in prov_norm:
+        return "pa trento"
+    return None
 
 
 def _regions_match(
     candidate_region: str,
     municipality: MunicipalityRef,
 ) -> bool:
-    cand_variants = _name_variants(candidate_region)
-    target_variants = _name_variants(municipality.regione)
-    if not cand_variants or not target_variants:
+    cand_canon = canonicalize_region_name(candidate_region)
+    target_canon = canonicalize_region_name(municipality.regione)
+    if not cand_canon or not target_canon:
         return False
 
-    # Handle Valle d'Aosta / Val d'Aosta / Vallée d'Aoste aliases
-    if (cand_variants & _VALLE_DAOSTA_ALIASES) and (target_variants & _VALLE_DAOSTA_ALIASES):
+    pa_role = _autonomous_province_role(municipality)
+    if pa_role is not None:
+        return cand_canon == pa_role
+
+    if cand_canon in {"pa bolzano", "pa trento"}:
+        return False
+
+    if cand_canon == target_canon:
         return True
 
-    # Handle separate P.A. Bolzano vs P.A. Trento entries in BUL regions list
-    sigla = municipality.sigla_provincia.strip().upper()
-    prov_norm = normalize_text(municipality.provincia)
-    is_bolzano = sigla == "BZ" or "bolzano" in prov_norm or "bozen" in prov_norm
-    is_trento = sigla == "TN" or "trento" in prov_norm
-    if cand_variants & _PA_BOLZANO_ALIASES:
-        return is_bolzano
-    if cand_variants & _PA_TRENTO_ALIASES:
-        return is_trento
-
-    for na in cand_variants:
-        for nb in target_variants:
-            if na == nb or na.startswith(nb) or nb.startswith(na):
-                return True
-    return False
+    cand_variants = bilingual_name_variants(candidate_region)
+    target_variants = bilingual_name_variants(municipality.regione)
+    return any(
+        na == nb or na.startswith(nb) or nb.startswith(na)
+        for na in cand_variants
+        for nb in target_variants
+    )
 
 
 def _extract_city_properties(payload: Any) -> dict[str, Any] | None:
@@ -288,6 +285,13 @@ def _match_region_id(regions_payload: Any, municipality: MunicipalityRef) -> str
         if reg_name and reg_id_val is not None and _regions_match(reg_name, municipality):
             return str(reg_id_val).strip()
 
+    # Live BUL /regions omits region_id="4" (Bolzano, 116 comuni) and lists only "21" (Trento)
+    pa_role = _autonomous_province_role(municipality)
+    if pa_role == "pa bolzano":
+        return "4"
+    if pa_role == "pa trento":
+        return "21"
+
     if is_ascii_digits(municipality.codice_regione):
         target_reg_int = str(int(municipality.codice_regione))
         for reg in regions:
@@ -299,15 +303,61 @@ def _match_region_id(regions_payload: Any, municipality: MunicipalityRef) -> str
 
 
 def _match_city_id(cities_payload: Any, municipality: MunicipalityRef) -> str | None:
-    target_variants = _name_variants(municipality.comune)
+    target_variants = bilingual_name_variants(municipality.comune)
     for city in _extract_list_items(cities_payload):
         city_name = _clean_str(
             city.get("name") or city.get("city_name") or city.get("comune") or city.get("nome")
         )
         cid = city.get("city_id") or city.get("id") or city.get("pro_com")
-        if city_name and cid is not None and bool(_name_variants(city_name) & target_variants):
+        if (
+            city_name
+            and cid is not None
+            and bool(bilingual_name_variants(city_name) & target_variants)
+        ):
             return str(cid).strip()
     return None
+
+
+def _build_bul_stats(
+    resolved_id: str,
+    props: dict[str, Any],
+    caveats: list[str],
+) -> BulMunicipalStats:
+    raw_wp = props.get("work_progress")
+    work_progress: dict[str, Any] = raw_wp if isinstance(raw_wp, dict) else {}
+    fiber_section = work_progress.get("fiber")
+    wireless_section = work_progress.get("wireless")
+    fiber = _extract_work_dates(fiber_section)
+    wireless = _extract_work_dates(wireless_section)
+    pcn_status = _extract_pcn_status(props.get("pcn"))
+
+    details: dict[str, Any] = {}
+    if "people_data" in props:
+        details["people_data"] = props["people_data"]
+    if isinstance(fiber_section, dict) and "all_status" in fiber_section:
+        details["fiber_all_status"] = fiber_section["all_status"]
+    if isinstance(wireless_section, dict) and "all_status" in wireless_section:
+        details["wireless_all_status"] = wireless_section["all_status"]
+
+    return BulMunicipalStats(
+        status="ok",
+        bul_city_id=resolved_id,
+        fiber_status=fiber["status"],
+        fiber_plan_start=fiber["plan_start"],
+        fiber_plan_end=fiber["plan_end"],
+        fiber_actual_start=fiber["actual_start"],
+        fiber_actual_end=fiber["actual_end"],
+        fiber_operability_date=fiber["operability_date"],
+        wireless_status=wireless["status"],
+        wireless_plan_start=wireless["plan_start"],
+        wireless_plan_end=wireless["plan_end"],
+        wireless_actual_start=wireless["actual_start"],
+        wireless_actual_end=wireless["actual_end"],
+        wireless_operability_date=wireless["operability_date"],
+        pcn_status=pcn_status,
+        caveats=caveats,
+        details=details,
+    )
 
 
 class BulClient:
@@ -316,7 +366,32 @@ class BulClient:
     def __init__(self, client: httpx.AsyncClient, cache: DiskCache) -> None:
         self._client = client
         self._cache = cache
-        self._resolved_city_ids: dict[str, str] = {}
+        self._resolved_city_ids: OrderedDict[str, tuple[float, str]] = OrderedDict()
+
+    def _get_resolved_city_id(self, codice_istat: str) -> str | None:
+        entry = self._resolved_city_ids.get(codice_istat)
+        if entry is None:
+            return None
+        expires_at, city_id = entry
+        if time.monotonic() >= expires_at:
+            self._resolved_city_ids.pop(codice_istat, None)
+            return None
+        self._resolved_city_ids.move_to_end(codice_istat)
+        return city_id
+
+    def _set_resolved_city_id(self, codice_istat: str, city_id: str) -> None:
+        now = time.monotonic()
+        self._resolved_city_ids[codice_istat] = (now + BUL_TTL_SECONDS, city_id)
+        self._resolved_city_ids.move_to_end(codice_istat)
+        if len(self._resolved_city_ids) > _RESOLVED_CITY_IDS_MAXSIZE:
+            expired = [k for k, (exp, _) in self._resolved_city_ids.items() if now >= exp]
+            for k in expired:
+                self._resolved_city_ids.pop(k, None)
+            while len(self._resolved_city_ids) > _RESOLVED_CITY_IDS_MAXSIZE:
+                self._resolved_city_ids.popitem(last=False)
+
+    def _evict_resolved_city_id(self, codice_istat: str) -> None:
+        self._resolved_city_ids.pop(codice_istat, None)
 
     async def _fetch_validated_json_bytes(
         self,
@@ -430,116 +505,80 @@ class BulClient:
         payload = _validate_bul_json_bytes(raw)
         return _extract_city_properties(payload), is_stale, stale_age
 
+    @staticmethod
+    def _record_stale_caveat(caveats: list[str], is_stale: bool, stale_age: float) -> None:
+        if is_stale:
+            caveats.append(f"BUL municipal data served from stale cache (age: {int(stale_age)}s).")
+
+    @staticmethod
+    def _alias_caveat(city_id: str, municipality: MunicipalityRef) -> str:
+        return (
+            f"Resolved BUL historic city_id {city_id} for "
+            f"{municipality.comune} (ISTAT {municipality.codice_istat}) "
+            "via BUL region directory."
+        )
+
+    async def _resolve_and_fetch_city_props(
+        self,
+        municipality: MunicipalityRef,
+    ) -> tuple[str, dict[str, Any] | None, list[str]]:
+        primary_id = municipality.pro_com_unpadded
+        cached_alias = self._get_resolved_city_id(municipality.codice_istat)
+        caveats: list[str] = []
+
+        if cached_alias is not None and cached_alias != primary_id:
+            props, is_stale, stale_age = await self._fetch_city_payload(cached_alias)
+            if props is not None:
+                self._record_stale_caveat(caveats, is_stale, stale_age)
+                caveats.append(self._alias_caveat(cached_alias, municipality))
+                return cached_alias, props, caveats
+            # Stale cached alias no longer resolves -> evict and fall through
+            self._evict_resolved_city_id(municipality.codice_istat)
+
+        try:
+            props, is_stale, stale_age = await self._fetch_city_payload(primary_id)
+            self._record_stale_caveat(caveats, is_stale, stale_age)
+        except Exception:
+            cached_fb_id = await self._resolve_city_id_from_cached_regions(municipality)
+            if cached_fb_id is None or cached_fb_id == primary_id:
+                raise
+            props, fb_stale, fb_age = await self._fetch_city_payload(cached_fb_id)
+            self._record_stale_caveat(caveats, fb_stale, fb_age)
+            if props is None:
+                raise
+            self._set_resolved_city_id(municipality.codice_istat, cached_fb_id)
+            caveats.append(self._alias_caveat(cached_fb_id, municipality))
+            return cached_fb_id, props, caveats
+
+        if props is not None:
+            return primary_id, props, caveats
+
+        fallback_id, fb_caveats = await self._resolve_city_id_via_regions(municipality)
+        caveats.extend(fb_caveats)
+        if fallback_id is not None and fallback_id != primary_id:
+            props, fb_stale, fb_age = await self._fetch_city_payload(fallback_id)
+            self._record_stale_caveat(caveats, fb_stale, fb_age)
+            if props is not None:
+                self._set_resolved_city_id(municipality.codice_istat, fallback_id)
+                caveats.append(self._alias_caveat(fallback_id, municipality))
+                return fallback_id, props, caveats
+
+        return primary_id, None, caveats
+
     async def get_municipality_stats(
         self,
         municipality: MunicipalityRef,
     ) -> BulMunicipalStats:
         """Fetch municipal BUL white-area work progress (never queries civic address-info)."""
-        primary_id = municipality.pro_com_unpadded
-        cached_alias = self._resolved_city_ids.get(municipality.codice_istat)
-        resolved_id = cached_alias or primary_id
-        caveats: list[str] = []
-
         try:
-            props: dict[str, Any] | None = None
-            if cached_alias is not None and cached_alias != primary_id:
-                props, is_stale, stale_age = await self._fetch_city_payload(cached_alias)
-                if is_stale:
-                    caveats.append(
-                        f"BUL municipal data served from stale cache (age: {int(stale_age)}s)."
-                    )
-                if props is not None:
-                    caveats.append(
-                        f"Resolved BUL historic city_id {cached_alias} for "
-                        f"{municipality.comune} (ISTAT {municipality.codice_istat}) "
-                        "via BUL region directory."
-                    )
-            else:
-                try:
-                    props, is_stale, stale_age = await self._fetch_city_payload(primary_id)
-                    if is_stale:
-                        caveats.append(
-                            f"BUL municipal data served from stale cache (age: {int(stale_age)}s)."
-                        )
-                except Exception as primary_exc:
-                    cached_fb_id = await self._resolve_city_id_from_cached_regions(municipality)
-                    if cached_fb_id is None or cached_fb_id == primary_id:
-                        raise primary_exc
-                    props, fb_stale, fb_age = await self._fetch_city_payload(cached_fb_id)
-                    if fb_stale:
-                        caveats.append(
-                            f"BUL municipal data served from stale cache (age: {int(fb_age)}s)."
-                        )
-                    if props is None:
-                        raise primary_exc
-                    resolved_id = cached_fb_id
-                    self._resolved_city_ids[municipality.codice_istat] = cached_fb_id
-                    caveats.append(
-                        f"Resolved BUL historic city_id {cached_fb_id} for "
-                        f"{municipality.comune} (ISTAT {municipality.codice_istat}) "
-                        "via BUL region directory."
-                    )
-
-                if props is None:
-                    fallback_id, fb_caveats = await self._resolve_city_id_via_regions(municipality)
-                    caveats.extend(fb_caveats)
-                    if fallback_id is not None and fallback_id != primary_id:
-                        props, fb_stale, fb_age = await self._fetch_city_payload(fallback_id)
-                        if fb_stale:
-                            caveats.append(
-                                f"BUL municipal data served from stale cache (age: {int(fb_age)}s)."
-                            )
-                        if props is not None:
-                            resolved_id = fallback_id
-                            self._resolved_city_ids[municipality.codice_istat] = fallback_id
-                            caveats.append(
-                                f"Resolved BUL historic city_id {fallback_id} for "
-                                f"{municipality.comune} (ISTAT {municipality.codice_istat}) "
-                                "via BUL region directory."
-                            )
-
+            resolved_id, props, caveats = await self._resolve_and_fetch_city_props(municipality)
             if props is None:
                 caveats.append(
                     f"Municipality '{municipality.comune}' ({municipality.codice_istat}) "
                     "was not found in Infratel BUL municipal records."
                 )
                 return BulMunicipalStats(status="not_found", caveats=caveats)
-
-            raw_wp = props.get("work_progress")
-            work_progress: dict[str, Any] = raw_wp if isinstance(raw_wp, dict) else {}
-            fiber_section = work_progress.get("fiber")
-            wireless_section = work_progress.get("wireless")
-            fiber = _extract_work_dates(fiber_section)
-            wireless = _extract_work_dates(wireless_section)
-            pcn_status = _extract_pcn_status(props.get("pcn"))
-
-            details: dict[str, Any] = {}
-            if "people_data" in props:
-                details["people_data"] = props["people_data"]
-            if isinstance(fiber_section, dict) and "all_status" in fiber_section:
-                details["fiber_all_status"] = fiber_section["all_status"]
-            if isinstance(wireless_section, dict) and "all_status" in wireless_section:
-                details["wireless_all_status"] = wireless_section["all_status"]
-
-            return BulMunicipalStats(
-                status="ok",
-                bul_city_id=resolved_id,
-                fiber_status=fiber["status"],
-                fiber_plan_start=fiber["plan_start"],
-                fiber_plan_end=fiber["plan_end"],
-                fiber_actual_start=fiber["actual_start"],
-                fiber_actual_end=fiber["actual_end"],
-                fiber_operability_date=fiber["operability_date"],
-                wireless_status=wireless["status"],
-                wireless_plan_start=wireless["plan_start"],
-                wireless_plan_end=wireless["plan_end"],
-                wireless_actual_start=wireless["actual_start"],
-                wireless_actual_end=wireless["actual_end"],
-                wireless_operability_date=wireless["operability_date"],
-                pcn_status=pcn_status,
-                caveats=caveats,
-                details=details,
-            )
+            return _build_bul_stats(resolved_id, props, caveats)
         except Exception as exc:
             logger.warning("BUL municipal fetch failed (%s)", type(exc).__name__)
             return BulMunicipalStats(

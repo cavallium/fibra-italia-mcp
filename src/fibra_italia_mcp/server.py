@@ -42,6 +42,7 @@ from fibra_italia_mcp.models import (
     ResponseStatus,
 )
 from fibra_italia_mcp.normalization import (
+    ParsedAddress,
     is_ascii_digits,
     is_env_truthy,
     normalize_istat_code,
@@ -76,10 +77,6 @@ _READ_ONLY_TOOL_ANNOTATIONS: Any = (
 )
 
 
-def _is_debug_enabled() -> bool:
-    return is_env_truthy("FIBRA_ITALIA_DEBUG")
-
-
 def _civic_error_result(
     source: CivicSourceName,
     source_kind: CivicSourceKind,
@@ -110,6 +107,26 @@ def _civic_skipped_result(
     )
 
 
+def _collect_task_outcome(
+    name: str,
+    task: asyncio.Task[Any],
+) -> tuple[Any, Exception | None]:
+    if task.cancelled():
+        return None, RuntimeError(f"Task '{name}' was cancelled")
+    try:
+        return task.result(), None
+    except asyncio.CancelledError:
+        return None, RuntimeError(f"Task '{name}' was cancelled")
+    except Exception as exc:
+        return None, exc
+
+
+def _timeout_error_for_budget(timeout: float) -> TimeoutError:
+    if timeout < 0.05:
+        return TimeoutError("Timed out (overall lookup budget exhausted)")
+    return TimeoutError(f"Timed out after {timeout:.1f}s overall lookup budget")
+
+
 async def _gather_with_budget(
     coros: dict[str, Coroutine[Any, Any, Any]],
     *,
@@ -123,10 +140,7 @@ async def _gather_with_budget(
         for coro in coros.values():
             coro.close()
         return {
-            name: (
-                None,
-                TimeoutError("Overall lookup budget exhausted before source query"),
-            )
+            name: (None, TimeoutError("Overall lookup budget exhausted before source query"))
             for name in coros
         }
 
@@ -149,27 +163,180 @@ async def _gather_with_budget(
     if pending:
         await asyncio.gather(*pending, return_exceptions=True)
 
-    outcomes: dict[str, tuple[Any, Exception | None]] = {}
-    for task in done:
-        name = task_to_name[task]
-        if task.cancelled():
-            outcomes[name] = (None, RuntimeError(f"Task '{name}' was cancelled"))
-            continue
-        try:
-            outcomes[name] = (task.result(), None)
-        except asyncio.CancelledError:
-            outcomes[name] = (None, RuntimeError(f"Task '{name}' was cancelled"))
-        except Exception as exc:
-            outcomes[name] = (None, exc)
-
+    outcomes: dict[str, tuple[Any, Exception | None]] = {
+        task_to_name[task]: _collect_task_outcome(task_to_name[task], task) for task in done
+    }
     for task in pending:
-        name = task_to_name[task]
-        outcomes[name] = (
-            None,
-            TimeoutError(f"Timed out after {timeout:.1f}s overall lookup budget"),
+        outcomes[task_to_name[task]] = (None, _timeout_error_for_budget(timeout))
+    return outcomes
+
+
+def _validate_address_input(
+    comune: str,
+    indirizzo: str,
+    civico: str | None,
+    provincia: str | None,
+    query: dict[str, Any],
+) -> tuple[ParsedAddress | None, AddressFiberResponse | None]:
+    if not comune or not comune.strip() or not indirizzo or not indirizzo.strip():
+        return None, AddressFiberResponse(
+            status="invalid_input",
+            query=query,
+            caveats=["Both 'comune' and 'indirizzo' must be non-empty strings."],
         )
 
-    return outcomes
+    if len(comune) > MAX_LOCATION_INPUT_LENGTH or len(indirizzo) > MAX_LOCATION_INPUT_LENGTH:
+        return None, AddressFiberResponse(
+            status="invalid_input",
+            query=query,
+            caveats=[
+                (
+                    f"Parameters 'comune' and 'indirizzo' must be at most "
+                    f"{MAX_LOCATION_INPUT_LENGTH} characters."
+                )
+            ],
+        )
+
+    if (civico is not None and len(civico) > MAX_QUALIFIER_INPUT_LENGTH) or (
+        provincia is not None and len(provincia) > MAX_QUALIFIER_INPUT_LENGTH
+    ):
+        return None, AddressFiberResponse(
+            status="invalid_input",
+            query=query,
+            caveats=[
+                (
+                    f"Parameters 'civico' and 'provincia' must be at most "
+                    f"{MAX_QUALIFIER_INPUT_LENGTH} characters."
+                )
+            ],
+        )
+
+    try:
+        parsed = parse_address_and_civico(indirizzo, civico)
+    except ValueError as exc:
+        return None, AddressFiberResponse(
+            status="invalid_input",
+            query=query,
+            caveats=[
+                (
+                    f"Invalid civic number ('civico'): {exc}. "
+                    "Provide a valid Italian civic number (e.g., '14', '2/A', '10 rosso', 'snc')."
+                )
+            ],
+        )
+
+    if not parsed.street or not street_body_tokens(parsed.street):
+        return None, AddressFiberResponse(
+            status="invalid_input",
+            query=query,
+            caveats=[
+                (
+                    "Invalid street name ('indirizzo'): provide a complete street name "
+                    "(e.g., 'Via Torino')."
+                )
+            ],
+        )
+
+    if parsed.civic_key is None or not parsed.civico:
+        return None, AddressFiberResponse(
+            status="invalid_input",
+            query=query,
+            caveats=[
+                (
+                    "Missing civic number ('civico'). Provide it via the 'civico' parameter "
+                    "or after a comma (e.g., 'Via 20 Settembre, 14')."
+                )
+            ],
+        )
+
+    return parsed, None
+
+
+def _validate_municipality_input(
+    comune: str,
+    provincia: str | None,
+    query: dict[str, Any],
+) -> MunicipalityCoverageResponse | None:
+    if not comune or not comune.strip():
+        return MunicipalityCoverageResponse(
+            status="invalid_input",
+            query=query,
+            caveats=["Parameter 'comune' must be a non-empty string."],
+        )
+
+    if len(comune) > MAX_LOCATION_INPUT_LENGTH:
+        return MunicipalityCoverageResponse(
+            status="invalid_input",
+            query=query,
+            caveats=[f"Parameter 'comune' must be at most {MAX_LOCATION_INPUT_LENGTH} characters."],
+        )
+
+    if provincia is not None and len(provincia) > MAX_QUALIFIER_INPUT_LENGTH:
+        return MunicipalityCoverageResponse(
+            status="invalid_input",
+            query=query,
+            caveats=[
+                (f"Parameter 'provincia' must be at most {MAX_QUALIFIER_INPUT_LENGTH} characters.")
+            ],
+        )
+    return None
+
+
+def _unwrap_civic_outcome(
+    outcomes: dict[str, tuple[Any, Exception | None]],
+    key: str,
+    source: CivicSourceName,
+    source_kind: CivicSourceKind,
+    log_label: str,
+) -> CivicSourceResult:
+    val, err = outcomes[key]
+    if err is not None:
+        logger.warning("%s failed (%s)", log_label, type(err).__name__)
+        return _civic_error_result(source, source_kind, f"{type(err).__name__}: {err}")
+    return val
+
+
+def _unwrap_municipal_outcomes(
+    outcomes: dict[str, tuple[Any, Exception | None]],
+    include_bul_details: bool,
+) -> tuple[AgcomMunicipalStats, ConnettiMunicipalStats, BulMunicipalStats]:
+    agcom_val, agcom_err = outcomes["agcom"]
+    if agcom_err is not None:
+        logger.warning("AGCOM municipal stats failed (%s)", type(agcom_err).__name__)
+        agcom_stats = AgcomMunicipalStats(
+            status="error",
+            error=f"{type(agcom_err).__name__}: {agcom_err}",
+        )
+    else:
+        agcom_stats = agcom_val
+
+    connetti_val, connetti_err = outcomes["connetti"]
+    if connetti_err is not None:
+        logger.warning("Connetti municipal stats failed (%s)", type(connetti_err).__name__)
+        connetti_stats = ConnettiMunicipalStats(
+            status="error",
+            error=f"{type(connetti_err).__name__}: {connetti_err}",
+        )
+    else:
+        connetti_stats = connetti_val[0]
+
+    if include_bul_details:
+        bul_val, bul_err = outcomes["bul"]
+        if bul_err is not None:
+            logger.warning("BUL municipal stats failed (%s)", type(bul_err).__name__)
+            bul_stats = BulMunicipalStats(
+                status="error",
+                error=f"{type(bul_err).__name__}: {bul_err}",
+            )
+        else:
+            bul_stats = bul_val
+    else:
+        bul_stats = BulMunicipalStats(
+            status="skipped",
+            caveats=["Skipped because include_bul_details=False."],
+        )
+
+    return agcom_stats, connetti_stats, bul_stats
 
 
 class FibraItaliaService:
@@ -248,6 +415,40 @@ class FibraItaliaService:
         if self._owns_http_client and not self.http_client.is_closed:
             await self.http_client.aclose()
 
+    async def _resolve_historic_sardegna(
+        self,
+        raw: str,
+        caveats: list[str],
+    ) -> MunicipalityRef | None:
+        if not (is_ascii_digits(raw) and 4 <= len(raw) <= 6):
+            return None
+        try:
+            historic = await self.connetti.resolve_historic_code(raw)
+        except Exception as exc:
+            logger.warning("Connetti historic code fallback failed (%s)", type(exc).__name__)
+            return None
+        if historic is None:
+            return None
+
+        hist_name, hist_region = historic
+        try:
+            mapped = await self.istat.resolve_by_name_and_region(hist_name, hist_region)
+        except Exception as exc:
+            logger.warning(
+                "ISTAT name+region lookup failed during historic fallback (%s)",
+                type(exc).__name__,
+            )
+            return None
+        if mapped is None:
+            return None
+
+        hist_padded = normalize_istat_code(raw)
+        caveats.append(
+            f"Translated historic pre-2026 ISTAT code '{hist_padded}' to 2026 "
+            f"ISTAT code '{mapped.codice_istat}' ({mapped.comune}, {mapped.sigla_provincia})."
+        )
+        return mapped
+
     async def _resolve_municipality(
         self,
         comune: str,
@@ -270,39 +471,9 @@ class FibraItaliaService:
         if candidates:
             return None, candidates, caveats, None
 
-        # Reverse historic pre-2026 Sardegna ISTAT code fallback (e.g. 090047 -> Olbia 113017)
-        if is_ascii_digits(raw) and 4 <= len(raw) <= 6:
-            try:
-                historic = await self.connetti.resolve_historic_code(raw)
-            except Exception as exc:
-                logger.warning(
-                    "Connetti historic code fallback failed (%s)",
-                    type(exc).__name__,
-                )
-                historic = None
-
-            if historic is not None:
-                hist_name, hist_region = historic
-                try:
-                    mapped = await self.istat.resolve_by_name_and_region(
-                        hist_name,
-                        hist_region,
-                    )
-                except Exception as exc:
-                    logger.warning(
-                        "ISTAT name+region lookup failed during historic fallback (%s)",
-                        type(exc).__name__,
-                    )
-                    mapped = None
-
-                if mapped is not None:
-                    hist_padded = normalize_istat_code(raw)
-                    caveats.append(
-                        f"Translated historic pre-2026 ISTAT code '{hist_padded}' to 2026 "
-                        f"ISTAT code '{mapped.codice_istat}' "
-                        f"({mapped.comune}, {mapped.sigla_provincia})."
-                    )
-                    return mapped, [], caveats, None
+        mapped = await self._resolve_historic_sardegna(raw, caveats)
+        if mapped is not None:
+            return mapped, [], caveats, None
 
         not_found_caveat = (
             f"Municipality '{raw}' was not found in ISTAT anagrafica. "
@@ -314,6 +485,37 @@ class FibraItaliaService:
         ):
             caveats.append(not_found_caveat)
         return None, [], caveats, None
+
+    async def _resolve_municipality_with_deadline(
+        self,
+        comune: str,
+        provincia: str | None,
+        *,
+        deadline: float,
+        total_timeout: float,
+    ) -> tuple[
+        MunicipalityRef | None,
+        list[DisambiguationCandidate],
+        list[str],
+        str | None,
+    ]:
+        try:
+            return await asyncio.wait_for(
+                self._resolve_municipality(comune, provincia),
+                timeout=max(0.0, deadline - time.monotonic()),
+            )
+        except (TimeoutError, asyncio.TimeoutError):
+            return (
+                None,
+                [],
+                [
+                    (
+                        f"Municipality resolution timed out after "
+                        f"{total_timeout:.1f}s overall lookup budget."
+                    )
+                ],
+                "timeout",
+            )
 
     async def check_address_fiber(
         self,
@@ -331,74 +533,19 @@ class FibraItaliaService:
             "provincia": provincia,
             "include_live_check": include_live_check,
         }
-
-        if not comune or not comune.strip() or not indirizzo or not indirizzo.strip():
-            return AddressFiberResponse(
-                status="invalid_input",
-                query=query,
-                caveats=["Both 'comune' and 'indirizzo' must be non-empty strings."],
-            )
-
-        if len(comune) > MAX_LOCATION_INPUT_LENGTH or len(indirizzo) > MAX_LOCATION_INPUT_LENGTH:
-            return AddressFiberResponse(
-                status="invalid_input",
-                query=query,
-                caveats=[
-                    f"Parameters 'comune' and 'indirizzo' must be at most "
-                    f"{MAX_LOCATION_INPUT_LENGTH} characters."
-                ],
-            )
-
-        if (civico is not None and len(civico) > MAX_QUALIFIER_INPUT_LENGTH) or (
-            provincia is not None and len(provincia) > MAX_QUALIFIER_INPUT_LENGTH
-        ):
-            return AddressFiberResponse(
-                status="invalid_input",
-                query=query,
-                caveats=[
-                    f"Parameters 'civico' and 'provincia' must be at most "
-                    f"{MAX_QUALIFIER_INPUT_LENGTH} characters."
-                ],
-            )
-
-        try:
-            parsed = parse_address_and_civico(indirizzo, civico)
-        except ValueError as exc:
-            return AddressFiberResponse(
-                status="invalid_input",
-                query=query,
-                caveats=[
-                    f"Invalid civic number ('civico'): {exc}. "
-                    "Provide a valid Italian civic number (e.g., '14', '2/A', '10 rosso', 'snc')."
-                ],
-            )
-
-        if not parsed.street or not street_body_tokens(parsed.street):
-            return AddressFiberResponse(
-                status="invalid_input",
-                query=query,
-                caveats=[
-                    "Invalid street name ('indirizzo'): provide a complete street name "
-                    "(e.g., 'Via Torino')."
-                ],
-            )
-
-        if parsed.civic_key is None or not parsed.civico:
-            return AddressFiberResponse(
-                status="invalid_input",
-                query=query,
-                caveats=[
-                    "Missing civic number ('civico'). Provide it via the 'civico' parameter "
-                    "or after a comma (e.g., 'Via 20 Settembre, 14')."
-                ],
-            )
+        parsed, invalid_resp = _validate_address_input(comune, indirizzo, civico, provincia, query)
+        if invalid_resp is not None:
+            return invalid_resp
+        assert parsed is not None
+        assert parsed.civic_key is not None
+        assert parsed.civico is not None
 
         query["parsed_street"] = parsed.street
         query["parsed_civico"] = parsed.civico
         if parsed.unit_info:
             query["unit_info"] = parsed.unit_info
 
-        if _is_debug_enabled():
+        if is_env_truthy("FIBRA_ITALIA_DEBUG"):
             logger.debug(
                 "check_address_fiber query comune=%r street=%r civico=%r",
                 comune,
@@ -407,21 +554,71 @@ class FibraItaliaService:
             )
 
         deadline = time.monotonic() + self.civic_timeout_seconds
-        try:
-            municipality, candidates, caveats, resolve_error = await asyncio.wait_for(
-                self._resolve_municipality(comune, provincia),
-                timeout=max(0.0, deadline - time.monotonic()),
-            )
-        except (TimeoutError, asyncio.TimeoutError):
-            return AddressFiberResponse(
-                status="error",
-                query=query,
-                caveats=[
-                    f"Municipality resolution timed out after "
-                    f"{self.civic_timeout_seconds:.1f}s overall lookup budget."
-                ],
+        (
+            municipality,
+            candidates,
+            caveats,
+            resolve_error,
+        ) = await self._resolve_municipality_with_deadline(
+            comune,
+            provincia,
+            deadline=deadline,
+            total_timeout=self.civic_timeout_seconds,
+        )
+        early = self._address_resolution_early_response(
+            query=query,
+            municipality=municipality,
+            candidates=candidates,
+            caveats=caveats,
+            resolve_error=resolve_error,
+        )
+        if early is not None:
+            return early
+        assert municipality is not None
+
+        if parsed.unit_info:
+            caveats.append(
+                f"Internal unit qualifier '{parsed.unit_info}' was stripped for civic matching."
             )
 
+        sources = await self._run_civic_sources(
+            municipality=municipality,
+            parsed=parsed,
+            include_live_check=include_live_check,
+            deadline=deadline,
+            caveats=caveats,
+        )
+        enabled_sources = [src for src in sources.values() if src.status != "skipped"]
+        top_status: ResponseStatus = (
+            "error"
+            if enabled_sources and all(src.status == "error" for src in enabled_sources)
+            else "ok"
+        )
+        verdict = compute_consensus(
+            sources["aruba_live"],
+            sources["agcom_visura_20m"],
+            sources["connetti_pnrr_1g"],
+        )
+        return AddressFiberResponse(
+            status=top_status,
+            query=query,
+            municipality=municipality,
+            verdict=verdict,
+            sources=sources,
+            caveats=caveats,
+        )
+
+    @staticmethod
+    def _address_resolution_early_response(
+        *,
+        query: dict[str, Any],
+        municipality: MunicipalityRef | None,
+        candidates: list[DisambiguationCandidate],
+        caveats: list[str],
+        resolve_error: str | None,
+    ) -> AddressFiberResponse | None:
+        if resolve_error == "timeout":
+            return AddressFiberResponse(status="error", query=query, caveats=caveats)
         if resolve_error is not None:
             return AddressFiberResponse(
                 status="error",
@@ -439,16 +636,20 @@ class FibraItaliaService:
                 ],
             )
         if municipality is None:
-            return AddressFiberResponse(
-                status="not_found",
-                query=query,
-                caveats=caveats,
-            )
+            return AddressFiberResponse(status="not_found", query=query, caveats=caveats)
+        return None
 
-        if parsed.unit_info:
-            caveats.append(
-                f"Internal unit qualifier '{parsed.unit_info}' was stripped for civic matching."
-            )
+    async def _run_civic_sources(
+        self,
+        *,
+        municipality: MunicipalityRef,
+        parsed: ParsedAddress,
+        include_live_check: bool,
+        deadline: float,
+        caveats: list[str],
+    ) -> dict[str, CivicSourceResult]:
+        assert parsed.civic_key is not None
+        assert parsed.civico is not None
 
         effective_live = include_live_check and not self.institutional_only
         coros: dict[str, Coroutine[Any, Any, Any]] = {
@@ -463,7 +664,7 @@ class FibraItaliaService:
                 parsed.civic_key,
             ),
         }
-
+        live_result: CivicSourceResult | None = None
         if effective_live:
             coros["aruba_live"] = self.aruba.check_address(
                 municipality,
@@ -483,61 +684,30 @@ class FibraItaliaService:
         outcomes = await _gather_with_budget(coros, timeout=remaining_budget)
 
         if effective_live:
-            res_val, res_err = outcomes["aruba_live"]
-            if res_err is not None:
-                logger.warning("Aruba live check failed (%s)", type(res_err).__name__)
-                live_result = _civic_error_result(
-                    "aruba_live",
-                    "live_commercial",
-                    f"{type(res_err).__name__}: {res_err}",
-                )
-            else:
-                live_result = res_val
-
-        agcom_val, agcom_err = outcomes["agcom_visura_20m"]
-        if agcom_err is not None:
-            logger.warning("AGCOM Visura check failed (%s)", type(agcom_err).__name__)
-            grid_result = _civic_error_result(
-                "agcom_visura_20m",
-                "institutional_grid_20m",
-                f"{type(agcom_err).__name__}: {agcom_err}",
+            live_result = _unwrap_civic_outcome(
+                outcomes, "aruba_live", "aruba_live", "live_commercial", "Aruba live check"
             )
-        else:
-            grid_result = agcom_val
+        assert live_result is not None
 
-        pnrr_val, pnrr_err = outcomes["connetti_pnrr_1g"]
-        if pnrr_err is not None:
-            logger.warning("Connetti PNRR civic check failed (%s)", type(pnrr_err).__name__)
-            pnrr_result = _civic_error_result(
-                "connetti_pnrr_1g",
-                "pnrr_plan",
-                f"{type(pnrr_err).__name__}: {pnrr_err}",
-            )
-        else:
-            pnrr_result = pnrr_val
-
-        sources = {
+        grid_result = _unwrap_civic_outcome(
+            outcomes,
+            "agcom_visura_20m",
+            "agcom_visura_20m",
+            "institutional_grid_20m",
+            "AGCOM Visura check",
+        )
+        pnrr_result = _unwrap_civic_outcome(
+            outcomes,
+            "connetti_pnrr_1g",
+            "connetti_pnrr_1g",
+            "pnrr_plan",
+            "Connetti PNRR civic check",
+        )
+        return {
             "aruba_live": live_result,
             "agcom_visura_20m": grid_result,
             "connetti_pnrr_1g": pnrr_result,
         }
-        enabled_sources = [src for src in sources.values() if src.status != "skipped"]
-        top_status: ResponseStatus = (
-            "error"
-            if enabled_sources and all(src.status == "error" for src in enabled_sources)
-            else "ok"
-        )
-
-        verdict = compute_consensus(live_result, grid_result, pnrr_result)
-
-        return AddressFiberResponse(
-            status=top_status,
-            query=query,
-            municipality=municipality,
-            verdict=verdict,
-            sources=sources,
-            caveats=caveats,
-        )
 
     async def get_municipality_coverage(
         self,
@@ -551,49 +721,74 @@ class FibraItaliaService:
             "provincia": provincia,
             "include_bul_details": include_bul_details,
         }
-
-        if not comune or not comune.strip():
-            return MunicipalityCoverageResponse(
-                status="invalid_input",
-                query=query,
-                caveats=["Parameter 'comune' must be a non-empty string."],
-            )
-
-        if len(comune) > MAX_LOCATION_INPUT_LENGTH:
-            return MunicipalityCoverageResponse(
-                status="invalid_input",
-                query=query,
-                caveats=[
-                    f"Parameter 'comune' must be at most {MAX_LOCATION_INPUT_LENGTH} characters."
-                ],
-            )
-
-        if provincia is not None and len(provincia) > MAX_QUALIFIER_INPUT_LENGTH:
-            return MunicipalityCoverageResponse(
-                status="invalid_input",
-                query=query,
-                caveats=[
-                    f"Parameter 'provincia' must be at most "
-                    f"{MAX_QUALIFIER_INPUT_LENGTH} characters."
-                ],
-            )
+        invalid_resp = _validate_municipality_input(comune, provincia, query)
+        if invalid_resp is not None:
+            return invalid_resp
 
         deadline = time.monotonic() + self.municipal_timeout_seconds
-        try:
-            municipality, candidates, caveats, resolve_error = await asyncio.wait_for(
-                self._resolve_municipality(comune, provincia),
-                timeout=max(0.0, deadline - time.monotonic()),
-            )
-        except (TimeoutError, asyncio.TimeoutError):
-            return MunicipalityCoverageResponse(
-                status="error",
-                query=query,
-                caveats=[
-                    f"Municipality resolution timed out after "
-                    f"{self.municipal_timeout_seconds:.1f}s overall lookup budget."
-                ],
-            )
+        (
+            municipality,
+            candidates,
+            caveats,
+            resolve_error,
+        ) = await self._resolve_municipality_with_deadline(
+            comune,
+            provincia,
+            deadline=deadline,
+            total_timeout=self.municipal_timeout_seconds,
+        )
+        early = self._municipality_resolution_early_response(
+            query=query,
+            municipality=municipality,
+            candidates=candidates,
+            caveats=caveats,
+            resolve_error=resolve_error,
+        )
+        if early is not None:
+            return early
+        assert municipality is not None
 
+        coros: dict[str, Coroutine[Any, Any, Any]] = {
+            "agcom": self.agcom.get_municipality_stats(municipality),
+            "connetti": self.connetti.get_municipality_stats(municipality),
+        }
+        if include_bul_details:
+            coros["bul"] = self.bul.get_municipality_stats(municipality)
+
+        remaining_budget = max(0.0, deadline - time.monotonic())
+        outcomes = await _gather_with_budget(coros, timeout=remaining_budget)
+        agcom_stats, connetti_stats, bul_stats = _unwrap_municipal_outcomes(
+            outcomes,
+            include_bul_details,
+        )
+
+        enabled_stats = [
+            s for s in (agcom_stats, connetti_stats, bul_stats) if s.status != "skipped"
+        ]
+        top_status: ResponseStatus = (
+            "error" if enabled_stats and all(s.status == "error" for s in enabled_stats) else "ok"
+        )
+        return MunicipalityCoverageResponse(
+            status=top_status,
+            query=query,
+            municipality=municipality,
+            agcom=agcom_stats,
+            connetti=connetti_stats,
+            bul=bul_stats,
+            caveats=caveats,
+        )
+
+    @staticmethod
+    def _municipality_resolution_early_response(
+        *,
+        query: dict[str, Any],
+        municipality: MunicipalityRef | None,
+        candidates: list[DisambiguationCandidate],
+        caveats: list[str],
+        resolve_error: str | None,
+    ) -> MunicipalityCoverageResponse | None:
+        if resolve_error == "timeout":
+            return MunicipalityCoverageResponse(status="error", query=query, caveats=caveats)
         if resolve_error is not None:
             return MunicipalityCoverageResponse(
                 status="error",
@@ -611,74 +806,8 @@ class FibraItaliaService:
                 ],
             )
         if municipality is None:
-            return MunicipalityCoverageResponse(
-                status="not_found",
-                query=query,
-                caveats=caveats,
-            )
-
-        coros: dict[str, Coroutine[Any, Any, Any]] = {
-            "agcom": self.agcom.get_municipality_stats(municipality),
-            "connetti": self.connetti.get_municipality_stats(municipality),
-        }
-        if include_bul_details:
-            coros["bul"] = self.bul.get_municipality_stats(municipality)
-
-        remaining_budget = max(0.0, deadline - time.monotonic())
-        outcomes = await _gather_with_budget(coros, timeout=remaining_budget)
-
-        agcom_val, agcom_err = outcomes["agcom"]
-        if agcom_err is not None:
-            logger.warning("AGCOM municipal stats failed (%s)", type(agcom_err).__name__)
-            agcom_stats = AgcomMunicipalStats(
-                status="error",
-                error=f"{type(agcom_err).__name__}: {agcom_err}",
-            )
-        else:
-            agcom_stats = agcom_val
-
-        connetti_val, connetti_err = outcomes["connetti"]
-        if connetti_err is not None:
-            logger.warning("Connetti municipal stats failed (%s)", type(connetti_err).__name__)
-            connetti_stats = ConnettiMunicipalStats(
-                status="error",
-                error=f"{type(connetti_err).__name__}: {connetti_err}",
-            )
-        else:
-            connetti_stats = connetti_val[0]
-
-        if include_bul_details:
-            bul_val, bul_err = outcomes["bul"]
-            if bul_err is not None:
-                logger.warning("BUL municipal stats failed (%s)", type(bul_err).__name__)
-                bul_stats = BulMunicipalStats(
-                    status="error",
-                    error=f"{type(bul_err).__name__}: {bul_err}",
-                )
-            else:
-                bul_stats = bul_val
-        else:
-            bul_stats = BulMunicipalStats(
-                status="skipped",
-                caveats=["Skipped because include_bul_details=False."],
-            )
-
-        enabled_stats = [
-            s for s in (agcom_stats, connetti_stats, bul_stats) if s.status != "skipped"
-        ]
-        top_status: ResponseStatus = (
-            "error" if enabled_stats and all(s.status == "error" for s in enabled_stats) else "ok"
-        )
-
-        return MunicipalityCoverageResponse(
-            status=top_status,
-            query=query,
-            municipality=municipality,
-            agcom=agcom_stats,
-            connetti=connetti_stats,
-            bul=bul_stats,
-            caveats=caveats,
-        )
+            return MunicipalityCoverageResponse(status="not_found", query=query, caveats=caveats)
+        return None
 
 
 def _extract_lifespan_service(ctx: Context | None) -> FibraItaliaService | None:
@@ -689,6 +818,24 @@ def _extract_lifespan_service(ctx: Context | None) -> FibraItaliaService | None:
     except (AttributeError, ValueError):
         return None
     return lifespan_ctx if isinstance(lifespan_ctx, FibraItaliaService) else None
+
+
+def _build_fastmcp_instance(
+    log_level: Literal["DEBUG", "WARNING"],
+    server_kwargs: dict[str, Any],
+) -> FastMCP:
+    try:
+        return FastMCP(
+            "fibra-italia-mcp",
+            version=__version__,
+            log_level=log_level,
+            **server_kwargs,
+        )
+    except TypeError:  # pragma: no cover - compatibility with mcp 1.x signatures
+        try:
+            return FastMCP("fibra-italia-mcp", log_level=log_level, **server_kwargs)
+        except TypeError:
+            return FastMCP("fibra-italia-mcp", **server_kwargs)
 
 
 def create_mcp_server(service: FibraItaliaService | None = None) -> FastMCP:
@@ -716,18 +863,7 @@ def create_mcp_server(service: FibraItaliaService | None = None) -> FastMCP:
             "live commercial Aruba sellability checks."
         ),
     }
-    try:
-        mcp = FastMCP(
-            "fibra-italia-mcp",
-            version=__version__,
-            log_level=log_level,
-            **server_kwargs,
-        )
-    except TypeError:  # pragma: no cover - compatibility with mcp 1.x signatures
-        try:
-            mcp = FastMCP("fibra-italia-mcp", log_level=log_level, **server_kwargs)
-        except TypeError:
-            mcp = FastMCP("fibra-italia-mcp", **server_kwargs)
+    mcp = _build_fastmcp_instance(log_level, server_kwargs)
 
     async def _acquire_service(
         ctx: Context | None,
@@ -762,7 +898,7 @@ def create_mcp_server(service: FibraItaliaService | None = None) -> FastMCP:
         status into a deterministic consensus verdict.
 
         Args:
-            comune: Italian municipality name, 6-digit ISTAT code (including historic
+            comune: Italian municipality name, 4-to-6 digit ISTAT code (including historic
                 pre-2026 Sardegna codes), or 4-char cadastral code. Must be an
                 administrative comune, not a frazione (e.g. 'Venezia', not 'Mestre').
             indirizzo: Street name (e.g. 'Via Torino', or 'Via Torino, 2' when civico
@@ -804,7 +940,7 @@ def create_mcp_server(service: FibraItaliaService | None = None) -> FastMCP:
         fiber/wireless/PCN work progress.
 
         Args:
-            comune: Italian municipality name, 6-digit ISTAT code (including historic
+            comune: Italian municipality name, 4-to-6 digit ISTAT code (including historic
                 pre-2026 Sardegna codes like '090047'), or 4-char cadastral code.
             provincia: Optional 2-letter province sigla (e.g. 'BG', 'LE') or province
                 name to disambiguate homonym municipalities.

@@ -8,7 +8,6 @@ import hashlib
 import io
 import json
 import logging
-import math
 import re
 import time
 from collections.abc import Sequence
@@ -27,14 +26,21 @@ from fibra_italia_mcp.models import (
 )
 from fibra_italia_mcp.normalization import (
     SARDEGNA_PROV_SIGLE,
+    SARDEGNA_PROVINCE_NAMES,
     CivicKey,
+    bilingual_name_variants,
+    canonicalize_wholesaler,
+    decode_csv_bytes,
     generate_street_query_variants,
     normalize_civico,
+    normalize_csv_headers,
     normalize_iso_date,
     normalize_istat_code,
     normalize_street,
     normalize_text,
     parse_address_and_civico,
+    parse_italian_float,
+    parse_italian_int,
     street_match_score,
 )
 from fibra_italia_mcp.sources import MAX_HTTP_BYTES, fetch_bytes_limited
@@ -67,7 +73,6 @@ REPORTISTICA_TITLE_RE = re.compile(r"^Reportistica (\d{6}) Comuni$")
 _SIGLA_PARENS_RE = re.compile(r"\(([A-Za-z]{2})\)")
 _SIGLA_COMMA_RE = re.compile(r",\s*([A-Za-z]{2})(?=\s*(?:,|$))")
 _SAFE_GRID_ID_RE = re.compile(r"^[A-Za-z0-9_-]+$")
-_THOUSANDS_DOT_RE = re.compile(r"^[+-]?[1-9]\d{0,2}(?:\.\d{3})+$")
 _LEADING_CAP_RE = re.compile(r"^\d{5}\s+")
 _STANDALONE_CAP_RE = re.compile(r"^\d{5}$", re.ASCII)
 _TRAILING_SIGLA_TOKEN_RE = re.compile(r"\s+([A-Za-z]{2})$")
@@ -192,29 +197,6 @@ _ITALIAN_PROV_SIGLE: frozenset[str] = frozenset(
     }
 )
 
-_SARDEGNA_PROVINCE_NAMES: frozenset[str] = frozenset(
-    {
-        "cagliari",
-        "carbonia iglesias",
-        "gallura nord est sardegna",
-        "medio campidano",
-        "nuoro",
-        "ogliastra",
-        "olbia tempio",
-        "oristano",
-        "sassari",
-        "sud sardegna",
-        "sulcis iglesiente",
-    }
-)
-
-
-def _decode_csv_bytes(data: bytes) -> str:
-    try:
-        return data.decode("utf-8-sig")
-    except UnicodeDecodeError:
-        return data.decode("cp1252", errors="replace")
-
 
 def _pack_agcom_csv_bundle(csv_bytes: bytes, meta: dict[str, Any]) -> bytes:
     header = _CSV_BUNDLE_PREFIX + json.dumps(meta, separators=(",", ":")).encode("utf-8") + b"\n"
@@ -241,45 +223,17 @@ def _clean_dash(value: Any) -> str | None:
     if value is None:
         return None
     s = str(value).strip()
-    if not s or s in {"-", "--", "N/A", "n/a", "null", "None"}:
+    if not s or s.lower() in {"-", "--", "\u2014", "\u2013", "n/a", "null", "none"}:
         return None
     return s
 
 
 def _parse_italian_pct(value: Any) -> float | None:
-    s = _clean_dash(value)
-    if s is None:
-        return None
-    cleaned = s.replace("%", "").strip()
-    if "," in cleaned and "." in cleaned:
-        cleaned = cleaned.replace(".", "").replace(",", ".")
-    elif "," in cleaned:
-        cleaned = cleaned.replace(",", ".")
-    try:
-        val = float(cleaned)
-    except ValueError:
-        return None
-    return val if math.isfinite(val) else None
+    return parse_italian_float(value, allow_thousands_dot=True)
 
 
 def _parse_italian_int(value: Any) -> int | None:
-    s = _clean_dash(value)
-    if s is None:
-        return None
-    cleaned = s.replace(" ", "")
-    if "," in cleaned and "." in cleaned:
-        cleaned = cleaned.replace(".", "").replace(",", ".")
-    elif "," in cleaned:
-        cleaned = cleaned.replace(",", ".")
-    elif _THOUSANDS_DOT_RE.fullmatch(cleaned):
-        cleaned = cleaned.replace(".", "")
-    try:
-        val = float(cleaned)
-    except ValueError:
-        return None
-    if not math.isfinite(val):
-        return None
-    return round(val)
+    return parse_italian_int(value)
 
 
 def _parse_optional_float(
@@ -287,21 +241,7 @@ def _parse_optional_float(
     *,
     allow_thousands_dot: bool = False,
 ) -> float | None:
-    s = _clean_dash(value)
-    if s is None:
-        return None
-    cleaned = s.replace(" ", "")
-    if "," in cleaned and "." in cleaned:
-        cleaned = cleaned.replace(".", "").replace(",", ".")
-    elif "," in cleaned:
-        cleaned = cleaned.replace(",", ".")
-    elif allow_thousands_dot and _THOUSANDS_DOT_RE.fullmatch(cleaned):
-        cleaned = cleaned.replace(".", "")
-    try:
-        val = float(cleaned)
-    except ValueError:
-        return None
-    return val if math.isfinite(val) else None
+    return parse_italian_float(value, allow_thousands_dot=allow_thousands_dot)
 
 
 def _is_valid_wgs84(lat: float | None, lon: float | None) -> bool:
@@ -316,36 +256,8 @@ def _aammgg_to_iso_date(aammgg: str) -> str:
     return f"20{aammgg[0:2]}-{aammgg[2:4]}-{aammgg[4:6]}"
 
 
-def _name_variants(name: str) -> set[str]:
-    """Return normalized full name plus any bilingual '/'-split segments."""
-    variants: set[str] = set()
-    full = normalize_text(name)
-    if full:
-        variants.add(full)
-    if "/" in name:
-        for part in name.split("/"):
-            part_norm = normalize_text(part)
-            if part_norm:
-                variants.add(part_norm)
-    return variants
-
-
 def _names_match_bilingual(a: str, b: str) -> bool:
-    return bool(_name_variants(a) & _name_variants(b))
-
-
-def _canonicalize_wholesaler(raw: str) -> str | None:
-    cleaned = _clean_dash(raw)
-    if cleaned is None:
-        return None
-    low = cleaned.lower()
-    if "fibercop" in low:
-        return "FiberCop"
-    if "open fiber" in low or "openfiber" in low:
-        return "Open Fiber"
-    if "fastweb" in low:
-        return "Fastweb"
-    return cleaned
+    return bool(bilingual_name_variants(a) & bilingual_name_variants(b))
 
 
 def _parse_wholesalers(raw: str | None) -> list[str]:
@@ -354,7 +266,7 @@ def _parse_wholesalers(raw: str | None) -> list[str]:
     seen: set[str] = set()
     result: list[str] = []
     for part in re.split(r"[;,]", raw):
-        canon = _canonicalize_wholesaler(part)
+        canon = canonicalize_wholesaler(part)
         if canon and canon not in seen:
             seen.add(canon)
             result.append(canon)
@@ -413,8 +325,8 @@ def _select_stage1_municipality(
     suggestions: list[dict[str, Any]],
     municipality: MunicipalityRef,
 ) -> dict[str, Any] | None:
-    target_names = _name_variants(municipality.comune)
-    target_provs = _name_variants(municipality.provincia)
+    target_names = bilingual_name_variants(municipality.comune)
+    target_provs = bilingual_name_variants(municipality.provincia)
     target_sigla = municipality.sigla_provincia.upper()
 
     # Pass 1: exact normalized (or bilingual) comune + exact sigla or explicit provincia segment
@@ -423,7 +335,7 @@ def _select_stage1_municipality(
         if not text or not sug.get("magicKey"):
             continue
         sug_comune_raw = _extract_comune_from_suggestion(text)
-        if not (_name_variants(sug_comune_raw) & target_names):
+        if not (bilingual_name_variants(sug_comune_raw) & target_names):
             continue
 
         sug_sigla = _extract_sigla_from_text(text)
@@ -434,7 +346,9 @@ def _select_stage1_municipality(
             continue
 
         parts = [p.strip() for p in text.split(",") if p.strip()]
-        if len(parts) > 1 and any(bool(_name_variants(part) & target_provs) for part in parts[1:]):
+        if len(parts) > 1 and any(
+            bool(bilingual_name_variants(part) & target_provs) for part in parts[1:]
+        ):
             return sug
 
     # Pass 2: bounded Sardegna sigla-set fallback when regione == Sardegna
@@ -447,7 +361,7 @@ def _select_stage1_municipality(
             sug_comune_raw = _extract_comune_from_suggestion(text)
             sug_sigla = _extract_sigla_from_text(text)
             if (
-                bool(_name_variants(sug_comune_raw) & target_names)
+                bool(bilingual_name_variants(sug_comune_raw) & target_names)
                 and sug_sigla in SARDEGNA_PROV_SIGLE
             ):
                 sardegna_matches.append(sug)
@@ -463,7 +377,7 @@ def _select_stage1_municipality(
         if _extract_sigla_from_text(text) is not None:
             continue
         parts = [p.strip() for p in text.split(",") if p.strip()]
-        if len(parts) == 1 and bool(_name_variants(parts[0]) & target_names):
+        if len(parts) == 1 and bool(bilingual_name_variants(parts[0]) & target_names):
             no_sigla_matches.append(sug)
     if len(no_sigla_matches) == 1:
         return no_sigla_matches[0]
@@ -483,10 +397,15 @@ def _is_municipality_segment(segment: str, municipality: MunicipalityRef) -> boo
     if len(cleaned) == 2 and cleaned.upper() in _ITALIAN_PROV_SIGLE:
         return True
 
-    seg_variants = _name_variants(cleaned)
-    comune_variants = _name_variants(municipality.comune)
-    regione_variants = _name_variants(municipality.regione)
-    return bool(seg_variants & (comune_variants | regione_variants))
+    seg_variants = bilingual_name_variants(cleaned)
+    muni_variants = (
+        bilingual_name_variants(municipality.comune)
+        | bilingual_name_variants(municipality.provincia)
+        | bilingual_name_variants(municipality.regione)
+    )
+    if normalize_text(municipality.regione) == "sardegna":
+        muni_variants |= SARDEGNA_PROVINCE_NAMES
+    return bool(seg_variants & muni_variants)
 
 
 def _extract_street_from_stage2(
@@ -584,9 +503,13 @@ def _extract_street_and_civic_from_text(
         non_muni = parts
 
     # Drop standalone 5-digit Italian CAP trailing after street + civic
-    # (e.g., "Milano, VIA TORINO, 2, 20123, MI" -> ["VIA TORINO", "2"])
-    while len(non_muni) >= 3 and _STANDALONE_CAP_RE.fullmatch(non_muni[-1]):
-        non_muni.pop()
+    # (e.g., "Milano, VIA TORINO, 2, 20123, MI" -> ["VIA TORINO", "2"],
+    #  and "VIA TORINO 2, 20123, Milano, MI" -> ["VIA TORINO 2"])
+    while len(non_muni) >= 2 and _STANDALONE_CAP_RE.fullmatch(non_muni[-1]):
+        if len(non_muni) >= 3 or parse_address_and_civico(non_muni[0]).civic_key is not None:
+            non_muni.pop()
+        else:
+            break
 
     joined = ", ".join(non_muni)
     parsed = parse_address_and_civico(joined)
@@ -636,16 +559,12 @@ def _select_stage3_civic(
             continue
 
         # 1. Delimiter-bounded prefix match against Stage 2 street suggestion
-        matched_via_prefix = False
         for prefix in prefixes:
             remainder = _match_delimiter_bounded_prefix(text, prefix)
             if remainder is not None:
                 cand_key = _try_normalize_civico(remainder)
                 if cand_key is not None and cand_key == civic_key:
                     return sug
-                matched_via_prefix = True
-        if matched_via_prefix:
-            continue
 
         # 2. Fallback: parse both street and civic and verify BOTH match
         cand_street, cand_key = _extract_street_and_civic_from_text(text, municipality)
@@ -665,7 +584,7 @@ def _address_contains_municipality_segment(
     municipality: MunicipalityRef,
 ) -> bool:
     """Verify municipality match via comma segments or whole-token match (never raw substring)."""
-    target_variants = _name_variants(municipality.comune)
+    target_variants = bilingual_name_variants(municipality.comune)
     if "," in address_str:
         for seg in address_str.split(","):
             cleaned = _SIGLA_PARENS_RE.sub("", seg).strip()
@@ -673,15 +592,14 @@ def _address_contains_municipality_segment(
             trailing_m = _TRAILING_SIGLA_TOKEN_RE.search(cleaned)
             if trailing_m and trailing_m.group(1).upper() in _ITALIAN_PROV_SIGLE:
                 cleaned = cleaned[: trailing_m.start()].strip()
-            if _name_variants(cleaned) & target_variants:
+            if bilingual_name_variants(cleaned) & target_variants:
                 return True
         return False
 
     norm_addr = normalize_text(address_str)
-    for variant in target_variants:
-        if re.search(rf"(?<!\w){re.escape(variant)}(?!\w)", norm_addr):
-            return True
-    return False
+    return any(
+        re.search(rf"(?<!\w){re.escape(variant)}(?!\w)", norm_addr) for variant in target_variants
+    )
 
 
 def _candidate_matches_municipality(
@@ -691,41 +609,37 @@ def _candidate_matches_municipality(
     attrs = candidate.get("attributes") or {}
 
     # Check explicit city attribute if provided (supports bilingual e.g. Bolzano/Bozen)
-    city_attr = (
-        attrs.get("City")
-        or attrs.get("Comune")
-        or attrs.get("COMUNE")
-        or attrs.get("comune")
-        or attrs.get("PlaceName")
-    )
-    if (
-        city_attr is not None
-        and str(city_attr).strip()
-        and not _names_match_bilingual(str(city_attr), municipality.comune)
+    city_attr_clean: str | None = None
+    for key in ("City", "Comune", "COMUNE", "comune", "PlaceName"):
+        cleaned = _clean_dash(attrs.get(key))
+        if cleaned is not None:
+            city_attr_clean = cleaned
+            break
+    if city_attr_clean is not None and not _names_match_bilingual(
+        city_attr_clean, municipality.comune
     ):
         return False
 
     # Check province/sigla attribute if provided
-    subregion = (
-        attrs.get("Subregion")
-        or attrs.get("Provincia")
-        or attrs.get("PROVINCIA")
-        or attrs.get("Sigla")
-    )
-    if subregion is not None and str(subregion).strip():
-        sub_str = str(subregion).strip()
-        if len(sub_str) == 2 and sub_str.isalpha():
+    subregion_clean: str | None = None
+    for key in ("Subregion", "Provincia", "PROVINCIA", "Sigla"):
+        cleaned = _clean_dash(attrs.get(key))
+        if cleaned is not None:
+            subregion_clean = cleaned
+            break
+    if subregion_clean is not None:
+        if len(subregion_clean) == 2 and subregion_clean.isalpha():
             if not _sigla_matches_municipality(
-                sub_str,
+                subregion_clean,
                 municipality,
                 allow_sardegna_fallback=True,
             ):
                 return False
         else:
-            sub_variants = _name_variants(sub_str)
-            prov_variants = _name_variants(municipality.provincia)
+            sub_variants = bilingual_name_variants(subregion_clean)
+            prov_variants = bilingual_name_variants(municipality.provincia)
             is_sardegna_prov = normalize_text(municipality.regione) == "sardegna" and bool(
-                sub_variants & _SARDEGNA_PROVINCE_NAMES
+                sub_variants & SARDEGNA_PROVINCE_NAMES
             )
             if not (sub_variants & prov_variants) and not is_sardegna_prov:
                 return False
@@ -740,7 +654,7 @@ def _candidate_matches_municipality(
             allow_sardegna_fallback=True,
         ):
             return False
-        if city_attr is None and not _address_contains_municipality_segment(
+        if not city_attr_clean and not _address_contains_municipality_segment(
             address_str, municipality
         ):
             return False
@@ -809,15 +723,9 @@ def _raise_if_arcgis_error(payload: Any, context: str) -> dict[str, Any]:
     return payload
 
 
-def _map_agcom_csv_headers(fieldnames: Sequence[str | None]) -> dict[str, str]:
+def _map_agcom_csv_headers(fieldnames: Sequence[str]) -> dict[str, str]:
     """Pre-compute logical column -> raw CSV header mapping once per CSV file."""
-    norm_to_raw: dict[str, str] = {}
-    for field in fieldnames:
-        if field is None:
-            continue
-        norm = normalize_text(field)
-        if norm and norm not in norm_to_raw:
-            norm_to_raw[norm] = field
+    norm_to_raw = normalize_csv_headers(fieldnames)
 
     missing = sorted(_AGCOM_REQUIRED_COLUMNS - set(norm_to_raw))
     if missing:
@@ -877,7 +785,7 @@ def _map_agcom_csv_headers(fieldnames: Sequence[str | None]) -> dict[str, str]:
 
 
 def _parse_agcom_municipal_csv(data: bytes) -> dict[str, dict[str, Any]]:
-    text = _decode_csv_bytes(data)
+    text = decode_csv_bytes(data)
     reader = csv.DictReader(io.StringIO(text), delimiter=";")
     if not reader.fieldnames:
         raise ValueError("AGCOM municipal CSV contains no header row")
@@ -959,7 +867,6 @@ class AgcomClient:
         self._csv_digest: bytes | None = None
         self._loaded_mtime_size: tuple[float, int] | None = None
         self._loaded_expires_at: float = 0.0
-        self._pending_parsed: tuple[bytes, dict[str, dict[str, Any]], dict[str, Any]] | None = None
         self._municipal_index: dict[str, dict[str, Any]] = {}
         self._municipal_meta: dict[str, Any] = {}
 
@@ -1014,7 +921,9 @@ class AgcomClient:
 
         return best_item_id, best_title, _aammgg_to_iso_date(best_aammgg)
 
-    async def _fetch_latest_municipal_csv(self) -> bytes:
+    async def _fetch_latest_municipal_csv(
+        self,
+    ) -> tuple[bytes, dict[str, dict[str, Any]], dict[str, Any]]:
         item_id, title, data_date = await self._discover_latest_reportistica()
         csv_bytes = await fetch_bytes_limited(
             self._client,
@@ -1030,8 +939,7 @@ class AgcomClient:
             "data_date": data_date,
         }
         bundled = _pack_agcom_csv_bundle(csv_bytes, meta)
-        self._pending_parsed = (bundled, parsed_index, meta)
-        return bundled
+        return bundled, parsed_index, meta
 
     def _read_cached_meta(self) -> dict[str, Any]:
         cached = self._cache.get(AGCOM_META_CACHE_KEY, AGCOM_CSV_TTL_SECONDS)
@@ -1051,18 +959,23 @@ class AgcomClient:
             if current_stat == self._loaded_mtime_size:
                 return []
 
+        fetched: list[tuple[bytes, dict[str, dict[str, Any]], dict[str, Any]]] = []
+
+        async def _fetch_and_capture() -> bytes:
+            bundled, parsed_index, meta = await self._fetch_latest_municipal_csv()
+            fetched.append((bundled, parsed_index, meta))
+            return bundled
+
         raw_blob, is_stale, stale_age = await self._cache.get_or_fetch(
             AGCOM_CSV_CACHE_KEY,
             AGCOM_CSV_TTL_SECONDS,
-            self._fetch_latest_municipal_csv,
+            _fetch_and_capture,
         )
         digest = hashlib.sha256(raw_blob).digest()
         if self._csv_digest != digest:
-            pending = self._pending_parsed
-            if pending is not None and pending[0] is raw_blob:
-                self._municipal_index = pending[1]
-                self._municipal_meta = pending[2]
-                self._pending_parsed = None
+            if fetched and fetched[0][0] is raw_blob:
+                self._municipal_index = fetched[0][1]
+                self._municipal_meta = fetched[0][2]
             else:
                 bundled_meta, csv_bytes = _unpack_agcom_csv_bundle(raw_blob)
                 self._municipal_index = await asyncio.to_thread(
@@ -1146,29 +1059,40 @@ class AgcomClient:
         payload = json.loads(raw.decode("utf-8"))
         return _raise_if_arcgis_error(payload, "geocode service")
 
-    async def _check_address_uncached(
+    @staticmethod
+    def _visura_not_found(
+        caveat: str,
+        *,
+        grid_20m_id: str | None = None,
+    ) -> CivicSourceResult:
+        return CivicSourceResult(
+            source="agcom_visura_20m",
+            source_kind="institutional_grid_20m",
+            status="not_found",
+            grid_20m_id=grid_20m_id,
+            caveats=[caveat],
+        )
+
+    async def _resolve_stage1(
         self,
         municipality: MunicipalityRef,
-        street: str,
-        civic_key: CivicKey,
-    ) -> CivicSourceResult:
-        # Stage 1: Municipality suggest
+    ) -> tuple[str, str] | CivicSourceResult:
         s1_payload = await self._post_geocode_json(
             AGCOM_SUGGEST_URL,
             {"text": municipality.comune, "maxSuggestions": "10", "f": "json"},
         )
         s1 = _select_stage1_municipality(s1_payload.get("suggestions") or [], municipality)
         if s1 is None:
-            return CivicSourceResult(
-                source="agcom_visura_20m",
-                source_kind="institutional_grid_20m",
-                status="not_found",
-                caveats=["AGCOM Visura geocoder did not match municipality."],
-            )
-        s1_text = str(s1["text"]).strip().rstrip(" ,")
-        s1_key = str(s1["magicKey"])
+            return self._visura_not_found("AGCOM Visura geocoder did not match municipality.")
+        return str(s1["text"]).strip().rstrip(" ,"), str(s1["magicKey"])
 
-        # Stage 2: Street suggest inside municipality (with fallback street query variants)
+    async def _resolve_stage2(
+        self,
+        municipality: MunicipalityRef,
+        street: str,
+        s1_text: str,
+        s1_key: str,
+    ) -> tuple[str, str, str] | CivicSourceResult:
         street_queries: list[str] = []
         seen_queries: set[str] = set()
         for q in (street.strip(), *generate_street_query_variants(street)):
@@ -1199,16 +1123,23 @@ class AgcomClient:
                 break
 
         if s2 is None:
-            return CivicSourceResult(
-                source="agcom_visura_20m",
-                source_kind="institutional_grid_20m",
-                status="not_found",
-                caveats=["AGCOM Visura geocoder did not match street inside municipality."],
+            return self._visura_not_found(
+                "AGCOM Visura geocoder did not match street inside municipality."
             )
         s2_text = str(s2["text"]).strip().rstrip(" ,")
         s2_key = str(s2["magicKey"])
         stage2_street = _extract_street_from_stage2(s2_text, s1_text, municipality)
+        return s2_text, s2_key, stage2_street
 
+    async def _resolve_stage3(
+        self,
+        municipality: MunicipalityRef,
+        street: str,
+        civic_key: CivicKey,
+        s2_text: str,
+        s2_key: str,
+        stage2_street: str,
+    ) -> tuple[str, str] | CivicSourceResult:
         # Build optional pre-slash bilingual Stage 2 prefix (e.g. "Bolzano, VIA MUSEO")
         alt_s2_text: str | None = None
         if "," in s2_text:
@@ -1218,7 +1149,6 @@ class AgcomClient:
                 if pre_slash:
                     alt_s2_text = f"{pre_slash},{s2_rest}"
 
-        # Stage 3: Exact 3-tuple civic number suggest with base_number & bilingual pre-slash retries
         civic_query = _format_civic_query(civic_key)
         civic_queries = [civic_query]
         if civic_key.base_number != civic_query:
@@ -1254,16 +1184,20 @@ class AgcomClient:
                 break
 
         if s3 is None:
-            return CivicSourceResult(
-                source="agcom_visura_20m",
-                source_kind="institutional_grid_20m",
-                status="not_found",
-                caveats=["AGCOM Visura geocoder did not find an exact civic number match."],
+            return self._visura_not_found(
+                "AGCOM Visura geocoder did not find an exact civic number match."
             )
-        s3_text = str(s3["text"]).strip()
-        s3_key = str(s3["magicKey"])
+        return str(s3["text"]).strip(), str(s3["magicKey"])
 
-        # Stage 4: findAddressCandidates with magicKey + cross-city & street/civic verification
+    async def _resolve_stage4(
+        self,
+        municipality: MunicipalityRef,
+        street: str,
+        civic_key: CivicKey,
+        s3_text: str,
+        s3_key: str,
+        stage2_street: str,
+    ) -> dict[str, Any] | CivicSourceResult:
         cand_payload = await self._post_geocode_json(
             AGCOM_FIND_CANDIDATES_URL,
             {
@@ -1275,14 +1209,10 @@ class AgcomClient:
         )
         candidates = cand_payload.get("candidates") or []
         if not candidates:
-            return CivicSourceResult(
-                source="agcom_visura_20m",
-                source_kind="institutional_grid_20m",
-                status="not_found",
-                caveats=["AGCOM Visura findAddressCandidates returned no candidates."],
+            return self._visura_not_found(
+                "AGCOM Visura findAddressCandidates returned no candidates."
             )
 
-        candidate: dict[str, Any] | None = None
         saw_city_mismatch = False
         for cand in candidates:
             if not _candidate_matches_municipality(cand, municipality):
@@ -1296,23 +1226,114 @@ class AgcomClient:
                 municipality,
             ):
                 continue
-            candidate = cand
-            break
+            return cand
 
-        if candidate is None:
-            caveat = (
-                "Rejected AGCOM Visura candidate due to cross-city municipality mismatch."
-                if saw_city_mismatch
-                else "Rejected AGCOM Visura candidate due to street or civic number mismatch."
-            )
-            return CivicSourceResult(
-                source="agcom_visura_20m",
-                source_kind="institutional_grid_20m",
-                status="not_found",
-                caveats=[caveat],
+        caveat = (
+            "Rejected AGCOM Visura candidate due to cross-city municipality mismatch."
+            if saw_city_mismatch
+            else "Rejected AGCOM Visura candidate due to street or civic number mismatch."
+        )
+        return self._visura_not_found(caveat)
+
+    async def _execute_grid20_query(self, params: dict[str, str]) -> list[dict[str, Any]]:
+        grid_raw = await fetch_bytes_limited(
+            self._client,
+            "GET",
+            AGCOM_GRID20_QUERY_URL,
+            max_bytes=MAX_HTTP_BYTES,
+            params=params,
+        )
+        grid_payload = _raise_if_arcgis_error(
+            json.loads(grid_raw.decode("utf-8")),
+            "grid20 query",
+        )
+        features = grid_payload.get("features") or []
+        return features if isinstance(features, list) else []
+
+    @staticmethod
+    def _build_point_grid20_params(loc_x: float, loc_y: float) -> dict[str, str]:
+        in_sr = "3857" if (abs(loc_x) > 180.0 or abs(loc_y) > 90.0) else "4326"
+        return {
+            "outFields": "*",
+            "returnGeometry": "false",
+            "f": "json",
+            "geometry": json.dumps({"x": loc_x, "y": loc_y}),
+            "geometryType": "esriGeometryPoint",
+            "inSR": in_sr,
+            "spatialRel": "esriSpatialRelIntersects",
+        }
+
+    async def _query_grid20(
+        self,
+        *,
+        grid_id: str | None,
+        loc_x: float | None,
+        loc_y: float | None,
+    ) -> CivicSourceResult:
+        has_valid_loc = (
+            loc_x is not None and loc_y is not None and not (loc_x == 0.0 and loc_y == 0.0)
+        )
+        if grid_id is None and not has_valid_loc:
+            return self._visura_not_found(
+                "AGCOM Visura candidate lacked both 20m grid ID and coordinates."
             )
 
-        cand_attrs = candidate.get("attributes") or {}
+        features: list[dict[str, Any]] = []
+        if grid_id is not None:
+            features = await self._execute_grid20_query(
+                {
+                    "outFields": "*",
+                    "returnGeometry": "false",
+                    "f": "json",
+                    "where": f"key_str_grid_20='{grid_id}'",
+                }
+            )
+
+        # Retry once with spatial point query when grid_id is absent or returned no feature
+        if not features and has_valid_loc and loc_x is not None and loc_y is not None:
+            features = await self._execute_grid20_query(
+                self._build_point_grid20_params(loc_x, loc_y)
+            )
+
+        if not features:
+            return self._visura_not_found(
+                "AGCOM 20m grid query returned no feature for this address.",
+                grid_20m_id=grid_id,
+            )
+
+        attrs = features[0].get("attributes") or {}
+        return self._build_civic_result(attrs, fallback_grid_id=grid_id, loc_x=loc_x, loc_y=loc_y)
+
+    async def _check_address_uncached(
+        self,
+        municipality: MunicipalityRef,
+        street: str,
+        civic_key: CivicKey,
+    ) -> CivicSourceResult:
+        s1_res = await self._resolve_stage1(municipality)
+        if isinstance(s1_res, CivicSourceResult):
+            return s1_res
+        s1_text, s1_key = s1_res
+
+        s2_res = await self._resolve_stage2(municipality, street, s1_text, s1_key)
+        if isinstance(s2_res, CivicSourceResult):
+            return s2_res
+        s2_text, s2_key, stage2_street = s2_res
+
+        s3_res = await self._resolve_stage3(
+            municipality, street, civic_key, s2_text, s2_key, stage2_street
+        )
+        if isinstance(s3_res, CivicSourceResult):
+            return s3_res
+        s3_text, s3_key = s3_res
+
+        cand_res = await self._resolve_stage4(
+            municipality, street, civic_key, s3_text, s3_key, stage2_street
+        )
+        if isinstance(cand_res, CivicSourceResult):
+            return cand_res
+
+        cand_attrs = cand_res.get("attributes") or {}
         agcom_ids = cand_attrs.get("AgcomIds")
         nested_grid_id = agcom_ids.get("gridid_20m") if isinstance(agcom_ids, dict) else None
         raw_grid_id = _clean_dash(
@@ -1326,62 +1347,10 @@ class AgcomClient:
             else None
         )
 
-        location = candidate.get("location") or {}
+        location = cand_res.get("location") or {}
         loc_x = _parse_optional_float(location.get("x"))
         loc_y = _parse_optional_float(location.get("y"))
-        has_valid_loc = (
-            loc_x is not None and loc_y is not None and not (loc_x == 0.0 and loc_y == 0.0)
-        )
-
-        # Stage 5: Grid20 MapServer/0/query
-        query_params: dict[str, str] = {
-            "outFields": "*",
-            "returnGeometry": "false",
-            "f": "json",
-        }
-        if grid_id is not None:
-            query_params["where"] = f"key_str_grid_20='{grid_id}'"
-        elif has_valid_loc and loc_x is not None and loc_y is not None:
-            in_sr = "3857" if (abs(loc_x) > 180.0 or abs(loc_y) > 90.0) else "4326"
-            query_params.update(
-                {
-                    "geometry": json.dumps({"x": loc_x, "y": loc_y}),
-                    "geometryType": "esriGeometryPoint",
-                    "inSR": in_sr,
-                    "spatialRel": "esriSpatialRelIntersects",
-                }
-            )
-        else:
-            return CivicSourceResult(
-                source="agcom_visura_20m",
-                source_kind="institutional_grid_20m",
-                status="not_found",
-                caveats=["AGCOM Visura candidate lacked both 20m grid ID and coordinates."],
-            )
-
-        grid_raw = await fetch_bytes_limited(
-            self._client,
-            "GET",
-            AGCOM_GRID20_QUERY_URL,
-            max_bytes=MAX_HTTP_BYTES,
-            params=query_params,
-        )
-        grid_payload = _raise_if_arcgis_error(
-            json.loads(grid_raw.decode("utf-8")),
-            "grid20 query",
-        )
-        features = grid_payload.get("features") or []
-        if not features:
-            return CivicSourceResult(
-                source="agcom_visura_20m",
-                source_kind="institutional_grid_20m",
-                status="not_found",
-                grid_20m_id=grid_id,
-                caveats=["AGCOM 20m grid query returned no feature for this address."],
-            )
-
-        attrs = features[0].get("attributes") or {}
-        return self._build_civic_result(attrs, fallback_grid_id=grid_id, loc_x=loc_x, loc_y=loc_y)
+        return await self._query_grid20(grid_id=grid_id, loc_x=loc_x, loc_y=loc_y)
 
     def _build_civic_result(
         self,

@@ -5,17 +5,26 @@ import pytest
 from fibra_italia_mcp.models import MunicipalityRef
 from fibra_italia_mcp.normalization import (
     SARDEGNA_PROV_SIGLE,
+    SARDEGNA_PROVINCE_NAMES,
     CivicKey,
+    bilingual_name_variants,
+    canonicalize_region_name,
+    canonicalize_wholesaler,
+    decode_csv_bytes,
     extract_dug_and_body,
     generate_street_query_variants,
     is_ascii_digits,
     normalize_civico,
+    normalize_csv_headers,
     normalize_dug_prefix,
     normalize_iso_date,
     normalize_istat_code,
     normalize_street,
     normalize_text,
     parse_address_and_civico,
+    parse_italian_float,
+    parse_italian_int,
+    split_multi_region_text,
     street_body_tokens,
     street_match_score,
 )
@@ -135,9 +144,134 @@ class TestTextAndDugNormalization:
         assert street_match_score("Via Torino", "v. torino") == 1.0
         assert street_match_score("Via Garibaldi", "Via Giuseppe Garibaldi") >= 0.75
         assert street_match_score("Via Verdi", "Via Giuseppe Verdi") >= 0.75
+        assert street_match_score("Via Mazzini", "Via Giuseppe Mazzini") >= 0.75
         assert street_match_score("Corso Umberto I", "Corso Umberto") >= 0.75
         assert street_match_score("SS 16", "Strada Statale 16 Adriatica") >= 0.75
         assert street_match_score("Via del Corso", "VIA DEL CORSO") == 1.0
+
+    @pytest.mark.parametrize(
+        ("requested", "candidate"),
+        [
+            ("Via Milano", "Via Giovanni da Milano"),
+            ("Via Roma", "Via Roma Libera"),
+            ("Via Roma", "Via Nuova Roma"),
+            ("Via Roma", "Via Roma Vecchia"),
+            ("Via Roma", "Via Roma Nord"),
+            ("Via Roma", "Via Porta Roma"),
+            ("Via Marco", "Via San Marco"),
+            ("Via Trento", "Via Trento e Trieste"),
+            ("Via San Giovanni", "Via San Giovanni Bosco"),
+            ("Via Santa Maria", "Via Santa Maria delle Grazie"),
+            ("Via Roma", "Via Martiri di Roma"),
+        ],
+    )
+    def test_street_match_score_rejects_subset_false_positives(
+        self, requested: str, candidate: str
+    ) -> None:
+        """R3D-1 & R3A-4: strict subsets with qualifiers/prepositions/suffixes stay <0.55."""
+        assert street_match_score(requested, candidate) < 0.55
+        assert street_match_score(candidate, requested) < 0.55
+
+    def test_contextual_article_i_vs_roman_one(self) -> None:
+        """R3A-5: 'i' article is stripped (not '1'); Roman 'I' before month or regal name -> '1'."""
+        assert street_match_score("Via tra i Monti", "Via tra Monti") == 1.0
+        assert street_match_score("Via sotto i Portici", "Via sotto Portici") == 1.0
+        assert street_body_tokens("Via tra i Monti") == frozenset({"tra", "monti"})
+
+        tra_variants = generate_street_query_variants("Via tra i Monti")
+        assert "via tra 1 monti" not in tra_variants
+        assert "tra 1 monti" not in tra_variants
+        assert "via tra monti" in tra_variants
+
+        maggio_variants = generate_street_query_variants("Via I Maggio")
+        assert "via 1 maggio" in maggio_variants
+        assert "via maggio" not in maggio_variants
+        assert "maggio" not in maggio_variants
+
+        assert street_match_score("Via I Maggio", "Via 1 Maggio") == 1.0
+        assert street_match_score("Corso Umberto I", "Corso Umberto 1") == 1.0
+
+    @pytest.mark.parametrize(
+        ("spelled", "numeric_or_roman"),
+        [
+            ("Via Venti Settembre", "Via XX Settembre"),
+            ("Via Venti Settembre", "Via 20 Settembre"),
+            ("Via Quattro Novembre", "Via IV Novembre"),
+            ("Via Quattro Novembre", "Via 4 Novembre"),
+            ("Via Venticinque Aprile", "Via XXV Aprile"),
+            ("Via Venticinque Aprile", "Via 25 Aprile"),
+            ("Via Primo Maggio", "Via I Maggio"),
+            ("Via Primo Maggio", "Via 1 Maggio"),
+            ("Via Due Giugno", "Via 2 Giugno"),
+            ("Via Ventiquattro Maggio", "Via XXIV Maggio"),
+        ],
+    )
+    def test_spelled_out_italian_date_street_numbers(
+        self, spelled: str, numeric_or_roman: str
+    ) -> None:
+        """R3A-6: spelled-out Italian date street numbers match Roman and Arabic forms."""
+        assert street_match_score(spelled, numeric_or_roman) == 1.0
+        assert street_match_score(numeric_or_roman, spelled) == 1.0
+        # Ensure 'Primo Levi' (surname, not date) is NOT converted to '1 levi'
+        assert street_body_tokens("Via Primo Levi") == frozenset({"primo", "levi"})
+
+    @pytest.mark.parametrize(
+        ("spelled", "expected_arabic", "expected_roman"),
+        [
+            ("Via Venti Settembre", "via 20 settembre", "via xx settembre"),
+            ("Via Quattro Novembre", "via 4 novembre", "via iv novembre"),
+            ("Via Venticinque Aprile", "via 25 aprile", "via xxv aprile"),
+            ("Via Primo Maggio", "via 1 maggio", "via i maggio"),
+        ],
+    )
+    def test_r3cr1_spelled_date_query_variants_emit_both_arabic_and_roman(
+        self,
+        spelled: str,
+        expected_arabic: str,
+        expected_roman: str,
+    ) -> None:
+        """R3-CR1: spelled-out Italian date streets emit BOTH Arabic and Roman variants (<= 4)."""
+        variants = generate_street_query_variants(spelled)
+        assert len(variants) <= 4
+        assert len(variants) == len(set(variants))
+        assert expected_arabic in variants
+        assert expected_roman in variants
+
+        # Non-date 'Primo Levi' must not emit Arabic or Roman date swaps
+        levi_variants = generate_street_query_variants("Via Primo Levi")
+        assert "via 1 levi" not in levi_variants
+        assert "via i levi" not in levi_variants
+
+    def test_venetian_regional_dugs_and_sr_sc_abbreviations(self) -> None:
+        """R3A-7: Venetian/regional DUGs and s.r./sr/s.c./sc abbreviations."""
+        assert normalize_dug_prefix("SR 11") == "strada regionale 11"
+        assert normalize_dug_prefix("S.R. 11 Padana") == "strada regionale 11 padana"
+        assert normalize_dug_prefix("SC 5") == "strada comunale 5"
+        assert normalize_dug_prefix("S.C. 5") == "strada comunale 5"
+
+        assert extract_dug_and_body("Sestiere San Marco") == ("sestiere", "san marco")
+        assert extract_dug_and_body("Campiello dei Miracoli") == ("campiello", "dei miracoli")
+        assert extract_dug_and_body("Salizada San Lio") == ("salizada", "san lio")
+        assert extract_dug_and_body("Sottoportico dei Preti") == ("sottoportico", "dei preti")
+        assert extract_dug_and_body("Corte Contarina") == ("corte", "contarina")
+        assert extract_dug_and_body("Riviera del Brenta") == ("riviera", "del brenta")
+        assert extract_dug_and_body("Rio Terà San Leonardo") == ("rio tera", "san leonardo")
+
+        assert street_match_score("Sestiere San Marco", "Campo San Marco") == 0.0
+        assert street_match_score("Sestiere San Marco", "Via San Marco") == 0.0
+        assert "dorsoduro" in generate_street_query_variants("Sestiere Dorsoduro")
+
+        # SR 11 / SC 5 must NOT be split into civico="11" / "5"
+        p_sr = parse_address_and_civico("SR 11")
+        assert p_sr.street == "SR 11"
+        assert p_sr.civico is None
+        p_sc = parse_address_and_civico("S.C. 5")
+        assert p_sc.street == "S.C. 5"
+        assert p_sc.civico is None
+        # SR 11 42 splits trailing civico cleanly
+        p_sr_civ = parse_address_and_civico("SR 11 42")
+        assert p_sr_civ.street == "SR 11"
+        assert p_sr_civ.civico == "42"
 
 
 class TestIstatDateAndSardegna:
@@ -217,6 +351,26 @@ class TestIstatDateAndSardegna:
     def test_normalize_iso_date_explicit_us_preference(self) -> None:
         assert normalize_iso_date("6/5/2026", prefer_day_first=False) == "2026-06-05"
         assert normalize_iso_date("6/5/2026", prefer_day_first=True) == "2026-05-06"
+
+    @pytest.mark.parametrize(
+        ("raw", "prefer_day_first", "expected"),
+        [
+            ("1/19/2024 12:00:00 AM", None, "2024-01-19"),
+            ("10/21/2024 12:00:00 AM", None, "2024-10-21"),
+            ("6/5/2024 12:00:00 AM", None, "2024-06-05"),
+            ("6/5/2024 12:00:00 AM", False, "2024-06-05"),
+            ("6/5/2024 12:00:00 AM", True, "2024-05-06"),
+            ("05/10/2026 00:00:00", None, "2026-10-05"),
+            ("05/10/2026 00:00:00", False, "2026-05-10"),
+            ("2026/09/30", None, "2026-09-30"),
+            ("2026/09/30 14:22:00", None, "2026-09-30"),
+        ],
+    )
+    def test_normalize_iso_date_timestamps_and_slash_iso(
+        self, raw: str, prefer_day_first: bool | None, expected: str
+    ) -> None:
+        """R3D-2 & R3A-10: support .NET AM/PM timestamps, HH:MM:SS, and YYYY/MM/DD."""
+        assert normalize_iso_date(raw, prefer_day_first=prefer_day_first) == expected
 
     def test_sardegna_prov_sigle_contains_historic_and_2026(self) -> None:
         assert isinstance(SARDEGNA_PROV_SIGLE, frozenset)
@@ -300,6 +454,13 @@ class TestCivicKeyNormalization:
             "10@A",
             "\u0661\u0660",
             "10/\u0661",
+            "0",
+            "00",
+            "0/A",
+            "20123 Milano",
+            "10/ROMA",
+            "10/A/B/C",
+            "10/1234",
         ],
     )
     def test_normalize_civico_invalid(self, bad: str) -> None:
@@ -548,3 +709,185 @@ class TestParseAddressAndCivico:
         assert p_sp.street == "Strada Provinciale 42"
         assert p_sp.civico == "5"
         assert p_sp.civic_key == CivicKey("5", "", "")
+
+    @pytest.mark.parametrize(
+        ("raw", "expected_street", "expected_civico", "expected_key"),
+        [
+            ("Via Torino, 2, 20123 Milano", "Via Torino", "2", CivicKey("2", "", "")),
+            ("Via Torino, 2, 20123 Milano MI", "Via Torino", "2", CivicKey("2", "", "")),
+            ("Via Torino, 2, 20123 Milano (MI)", "Via Torino", "2", CivicKey("2", "", "")),
+            ("Via Torino, 2, 20123", "Via Torino", "2", CivicKey("2", "", "")),
+            ("Via Torino, 2/A, 20123, Milano, MI", "Via Torino", "2/A", CivicKey("2", "A", "")),
+            ("Via Torino 2, 20123 Milano", "Via Torino", "2", CivicKey("2", "", "")),
+            ("Via Torino, 20123 Milano", "Via Torino", None, None),
+            ("Via Torino, 20123", "Via Torino", None, None),
+        ],
+    )
+    def test_pasted_address_strips_trailing_cap_and_locality_cleanly(
+        self,
+        raw: str,
+        expected_street: str,
+        expected_civico: str | None,
+        expected_key: CivicKey | None,
+    ) -> None:
+        """R3A-3: pasted addresses with CAP/locality must never become civic numbers."""
+        parsed = parse_address_and_civico(raw)
+        assert parsed.street == expected_street
+        assert parsed.civico == expected_civico
+        assert parsed.civic_key == expected_key
+
+    def test_non_cap_comma_description_preserved_when_no_civico(self) -> None:
+        parsed = parse_address_and_civico("Via Roma, traversa destra")
+        assert parsed.street == "Via Roma, traversa destra"
+        assert parsed.civico is None
+        assert parsed.civic_key is None
+
+
+class TestSharedCrossAdapterHelpers:
+    def test_sardegna_province_names_contains_11_historic_and_2026_names(self) -> None:
+        assert isinstance(SARDEGNA_PROVINCE_NAMES, frozenset)
+        assert len(SARDEGNA_PROVINCE_NAMES) == 11
+        assert {"cagliari", "gallura nord est sardegna", "olbia tempio", "sud sardegna"} <= set(
+            SARDEGNA_PROVINCE_NAMES
+        )
+
+    def test_bilingual_name_variants(self) -> None:
+        assert bilingual_name_variants("Bolzano/Bozen") == {"bolzano bozen", "bolzano", "bozen"}
+        assert bilingual_name_variants("Valle d'Aosta/Vallée d'Aoste") == {
+            "valle d aosta vallee d aoste",
+            "valle d aosta",
+            "vallee d aoste",
+        }
+        assert bilingual_name_variants("Milano") == {"milano"}
+        assert bilingual_name_variants("   ") == set()
+
+    @pytest.mark.parametrize(
+        ("raw", "expected"),
+        [
+            ("Trentino-Alto Adige/Südtirol", "trentino alto adige"),
+            ("P.A. di Bolzano", "pa bolzano"),
+            ("P.A. Bolzano", "pa bolzano"),
+            ("Provincia Autonoma di Bolzano", "pa bolzano"),
+            ("Alto Adige", "pa bolzano"),
+            ("Südtirol", "pa bolzano"),
+            ("P.A. di Trento", "pa trento"),
+            ("Provincia Autonoma di Trento", "pa trento"),
+            ("Trentino", "pa trento"),
+            ("Val d'Aosta", "valle d aosta"),
+            ("Valle d'Aosta/Vallée d'Aoste", "valle d aosta"),
+            ("Vallée d'Aoste", "valle d aosta"),
+            ("Friuli-Venezia Giulia", "friuli venezia giulia"),
+            ("Emilia-Romagna", "emilia romagna"),
+            ("Lombardia", "lombardia"),
+            ("   ", ""),
+        ],
+    )
+    def test_canonicalize_region_name(self, raw: str, expected: str) -> None:
+        assert canonicalize_region_name(raw) == expected
+
+    @pytest.mark.parametrize(
+        ("raw", "expected"),
+        [
+            ("Trentino-Alto Adige/Südtirol", ["trentino alto adige"]),
+            ("Valle d'Aosta/Vallée d'Aoste", ["valle d aosta"]),
+            ("Bolzano/Bozen", ["pa bolzano"]),
+            ("P.A. di Bolzano / P.A. di Trento", ["pa bolzano", "pa trento"]),
+            (
+                "Piemonte, Liguria, Valle d'Aosta/Vallée d'Aoste",
+                ["piemonte", "liguria", "valle d aosta"],
+            ),
+            ("Lazio; Sardegna", ["lazio", "sardegna"]),
+            ("Abruzzo/Molise/Marche", ["abruzzo", "molise", "marche"]),
+            ("Lombardia, Lombardia", ["lombardia"]),
+        ],
+    )
+    def test_split_multi_region_text(self, raw: str, expected: list[str]) -> None:
+        """R3B-11: split multi-region cells without corrupting bilingual '/' region names."""
+        assert split_multi_region_text(raw) == expected
+
+    @pytest.mark.parametrize(
+        ("raw", "expected"),
+        [
+            ("1.234", 1234),
+            ("1.234.567", 1234567),
+            ("0.123", 0),
+            ("12,6", 13),
+            ("1.234,5", 1234),
+            ("85%", 85),
+            (42, 42),
+            (42.7, 43),
+            ("inf", None),
+            ("-inf", None),
+            ("nan", None),
+            ("1e500", None),
+            ("-", None),
+            ("N/A", None),
+            ("", None),
+            (None, None),
+            (True, None),
+            (False, None),
+        ],
+    )
+    def test_parse_italian_int(self, raw: object, expected: int | None) -> None:
+        """R3B-13: Italian thousands dots, decimals, and non-finite guards."""
+        assert parse_italian_int(raw) == expected
+
+    @pytest.mark.parametrize(
+        ("raw", "allow_thousands_dot", "expected"),
+        [
+            ("2.500", True, 2500.0),
+            ("2.500", False, 2.5),
+            ("0.123", True, 0.123),
+            ("1.234,56", True, 1234.56),
+            ("85,4%", True, 85.4),
+            ("1,234.56", True, 1234.56),
+            ("inf", True, None),
+            ("nan", True, None),
+            ("1e500", True, None),
+            ("-", True, None),
+            (True, True, None),
+            (None, True, None),
+        ],
+    )
+    def test_parse_italian_float(
+        self, raw: object, allow_thousands_dot: bool, expected: float | None
+    ) -> None:
+        got = parse_italian_float(raw, allow_thousands_dot=allow_thousands_dot)
+        if expected is None:
+            assert got is None
+        else:
+            assert got == pytest.approx(expected)
+
+    @pytest.mark.parametrize(
+        ("raw", "expected"),
+        [
+            ("FiberCop S.p.A.", "FiberCop"),
+            ("FIBERCOP", "FiberCop"),
+            ("Open Fiber S.p.A.", "Open Fiber"),
+            ("OpenFiber", "Open Fiber"),
+            ("Fastweb S.p.A.", "Fastweb"),
+            ("Unidata  S.p.A.", "Unidata S.p.A."),
+            ("-", None),
+            ("N/A", None),
+            ("   ", None),
+            (None, None),
+        ],
+    )
+    def test_canonicalize_wholesaler(self, raw: str | None, expected: str | None) -> None:
+        assert canonicalize_wholesaler(raw) == expected
+
+    def test_decode_csv_bytes_utf8_bom_and_cp1252_fallback(self) -> None:
+        utf8_bom = "\ufeffComune,Città\nForlì,10\n".encode()
+        assert decode_csv_bytes(utf8_bom) == "Comune,Città\nForlì,10\n"
+
+        cp1252 = "Comune,Città\nForlì,10\n".encode("cp1252")
+        assert decode_csv_bytes(cp1252) == "Comune,Città\nForlì,10\n"
+
+    def test_normalize_csv_headers(self) -> None:
+        assert normalize_csv_headers(None) == {}
+        assert normalize_csv_headers([]) == {}
+        headers = normalize_csv_headers(["PRO_COM", "Città / Comune", "pro com", ""])
+        assert headers == {
+            "pro com": "PRO_COM",
+            "citta comune": "Città / Comune",
+        }

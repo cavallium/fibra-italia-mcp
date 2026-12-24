@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import io
-import os
 import struct
 import zipfile
 from pathlib import Path
@@ -25,6 +24,7 @@ from fibra_italia_mcp.sources.istat import (
     ZipBombError,
     validate_xlsx_zip_bytes,
 )
+from tests.conftest import age_file
 
 ISTAT_HEADERS = [
     "Codice Regione",
@@ -348,17 +348,12 @@ async def test_istat_missing_required_headers_raises_value_error(tmp_path: Path)
                 await repo.resolve_municipality("Milano")
 
 
-def _age_file(path: Path, seconds: float) -> None:
-    old_mtime = os.path.getmtime(path) - seconds
-    os.utime(path, (old_mtime, old_mtime))
-
-
 async def test_istat_frazione_not_found_returns_caveat_and_stale_if_error(tmp_path: Path) -> None:
     xlsx_bytes = _build_istat_xlsx(_sample_rows())
     cache = DiskCache(tmp_path)
     path = cache.put("istat_elenco_comuni.xlsx", xlsx_bytes)
     # Age cache entry beyond 7d TTL to trigger stale-if-error
-    _age_file(path, 8 * 24 * 3600)
+    age_file(path, 8 * 24 * 3600)
 
     with respx.mock(assert_all_called=True) as mock:
         mock.get(ISTAT_XLSX_URL).mock(return_value=httpx.Response(503))
@@ -449,7 +444,7 @@ async def test_istat_invalid_payload_does_not_poison_cache_and_uses_stale_if_err
     valid_xlsx = _build_istat_xlsx(_sample_rows())
     cache = DiskCache(tmp_path)
     path = cache.put("istat_elenco_comuni.xlsx", valid_xlsx)
-    _age_file(path, 8 * 24 * 3600)
+    age_file(path, 8 * 24 * 3600)
 
     oversized = b"\x00" * (MAX_XLSX_UNCOMPRESSED_BYTES + 1024)
     bomb_bytes = _make_zip_bytes({"xl/worksheets/sheet1.xml": oversized})
@@ -673,3 +668,266 @@ async def test_istat_cold_fetch_parses_once_and_warm_calls_skip_disk_read(
             assert roma is not None
             assert roma.codice_istat == "058091"
             assert parse_calls == 2
+
+
+async def test_r3d3_istat_everyday_city_aliases_spacing_and_disambiguation(tmp_path: Path) -> None:
+    """R3D-3: compact & preposition-stripped fallback resolves everyday Italian city names."""
+    rows = [
+        *_sample_rows(),
+        [
+            "07",
+            "008",
+            "008",
+            "055",
+            "008055",
+            "Sanremo",
+            "Sanremo",
+            None,
+            1,
+            "Nord-ovest",
+            "Liguria",
+            "Imperia",
+            1,
+            0,
+            "IM",
+            8055,
+            "I138",
+        ],
+        [
+            "08",
+            "035",
+            "035",
+            "033",
+            "035033",
+            "Reggio nell'Emilia",
+            "Reggio nell'Emilia",
+            None,
+            2,
+            "Nord-est",
+            "Emilia-Romagna",
+            "Reggio nell'Emilia",
+            1,
+            1,
+            "RE",
+            35033,
+            "H223",
+        ],
+        [
+            "18",
+            "080",
+            "080",
+            "063",
+            "080063",
+            "Reggio di Calabria",
+            "Reggio di Calabria",
+            None,
+            4,
+            "Sud",
+            "Calabria",
+            "Reggio Calabria",
+            3,
+            1,
+            "RC",
+            80063,
+            "H224",
+        ],
+        [
+            "15",
+            "065",
+            "065",
+            "037",
+            "065037",
+            "Cava de' Tirreni",
+            "Cava de' Tirreni",
+            None,
+            4,
+            "Sud",
+            "Campania",
+            "Salerno",
+            1,
+            0,
+            "SA",
+            65037,
+            "C361",
+        ],
+        # Two synthetic comuni colliding under preposition stripping -> must disambiguate!
+        [
+            "05",
+            "025",
+            "025",
+            "051",
+            "025051",
+            "San Vito di Cadore",
+            "San Vito di Cadore",
+            None,
+            2,
+            "Nord-est",
+            "Veneto",
+            "Belluno",
+            1,
+            0,
+            "BL",
+            25051,
+            "I392",
+        ],
+        [
+            "05",
+            "026",
+            "026",
+            "099",
+            "026099",
+            "San Vito del Cadore",
+            "San Vito del Cadore",
+            None,
+            2,
+            "Nord-est",
+            "Veneto",
+            "Treviso",
+            1,
+            0,
+            "TV",
+            26099,
+            "Z991",
+        ],
+    ]
+    xlsx_bytes = _build_istat_xlsx(rows)
+    with respx.mock(assert_all_called=True) as mock:
+        mock.get(ISTAT_XLSX_URL).mock(return_value=httpx.Response(200, content=xlsx_bytes))
+        async with create_stateless_client() as client:
+            repo = IstatRepository(client, DiskCache(tmp_path))
+
+            sanremo, cands, _ = await repo.resolve_municipality("San Remo")
+            assert sanremo is not None
+            assert cands == []
+            assert sanremo.codice_istat == "008055"
+
+            re_ref, cands, _ = await repo.resolve_municipality("Reggio Emilia")
+            assert re_ref is not None
+            assert cands == []
+            assert re_ref.codice_istat == "035033"
+
+            rc_ref, cands, _ = await repo.resolve_municipality("Reggio Calabria")
+            assert rc_ref is not None
+            assert cands == []
+            assert rc_ref.codice_istat == "080063"
+
+            cava_ref, cands, _ = await repo.resolve_municipality("Cava dei Tirreni")
+            assert cava_ref is not None
+            assert cands == []
+            assert cava_ref.codice_istat == "065037"
+
+            # Exact match still wins over preposition-stripped sibling
+            exact_sv, cands, _ = await repo.resolve_municipality("San Vito di Cadore")
+            assert exact_sv is not None
+            assert cands == []
+            assert exact_sv.codice_istat == "025051"
+
+            # Ambiguous preposition-stripped fallback must return candidates, never guess
+            ambig_ref, ambig_cands, _ = await repo.resolve_municipality("San Vito Cadore")
+            assert ambig_ref is None
+            assert len(ambig_cands) == 2
+            assert {c.codice_istat for c in ambig_cands} == {"025051", "026099"}
+
+            # Disambiguated with provincia
+            bl_ref, bl_cands, _ = await repo.resolve_municipality("San Vito Cadore", provincia="BL")
+            assert bl_ref is not None
+            assert bl_cands == []
+            assert bl_ref.codice_istat == "025051"
+
+
+async def test_r3b8_r3b11_istat_no_pending_memory_pin_and_canonical_region_match(
+    tmp_path: Path,
+) -> None:
+    """R3B-8 & R3B-11: no _pending_parsed pin on unchanged refresh; canonical region aliases."""
+    rows = [
+        *_sample_rows(),
+        [
+            "02",
+            "007",
+            "007",
+            "003",
+            "007003",
+            "Aosta/Aoste",
+            "Aosta",
+            "Aoste",
+            1,
+            "Nord-ovest",
+            "Valle d'Aosta/Vallée d'Aoste",
+            "Valle d'Aosta/Vallée d'Aoste",
+            1,
+            1,
+            "AO",
+            7003,
+            "A326",
+        ],
+    ]
+    xlsx_bytes = _build_istat_xlsx(rows)
+    cache = DiskCache(tmp_path)
+    with respx.mock(assert_all_called=True) as mock:
+        mock.get(ISTAT_XLSX_URL).mock(return_value=httpx.Response(200, content=xlsx_bytes))
+        async with create_stateless_client() as client:
+            repo = IstatRepository(client, cache)
+            aosta = await repo.resolve_by_name_and_region("Aosta", "Val d'Aosta")
+            assert aosta is not None
+            assert aosta.codice_istat == "007003"
+            assert not hasattr(repo, "_pending_parsed")
+
+            # Age cache beyond TTL and return identical bytes -> must not pin parsed data
+            path = cache._resolve_key_path("istat_elenco_comuni.xlsx")
+            age_file(path, 8 * 24 * 3600)
+            bz = await repo.resolve_by_name_and_region("Bolzano", "Trentino-Alto Adige")
+            assert bz is not None
+            assert bz.codice_istat == "021008"
+            assert not hasattr(repo, "_pending_parsed")
+
+
+async def test_r3cr2_istat_regions_match_pa_bolzano_and_pa_trento_with_taa(
+    tmp_path: Path,
+) -> None:
+    """R3-CR2: P.A. Bolzano and P.A. Trento match Trentino-Alto Adige, never each other."""
+    from fibra_italia_mcp.sources.istat import _regions_match
+
+    assert _regions_match("Trentino-Alto Adige/Südtirol", "P.A. Bolzano") is True
+    assert _regions_match("P.A. di Bolzano", "Trentino-Alto Adige") is True
+    assert _regions_match("Alto Adige", "Trentino-Alto Adige/Südtirol") is True
+    assert _regions_match("Trentino-Alto Adige/Südtirol", "P.A. Trento") is True
+    assert _regions_match("P.A. di Trento", "Trentino-Alto Adige") is True
+    assert _regions_match("Trentino", "Trentino-Alto Adige/Südtirol") is True
+    assert _regions_match("P.A. Bolzano", "P.A. Trento") is False
+    assert _regions_match("P.A. Bolzano", "Lombardia") is False
+
+    rows = [
+        *_sample_rows(),
+        [
+            "04",
+            "022",
+            "022",
+            "205",
+            "022205",
+            "Trento",
+            "Trento",
+            None,
+            2,
+            "Nord-est",
+            "Trentino-Alto Adige/Südtirol",
+            "Trento",
+            2,
+            1,
+            "TN",
+            22205,
+            "L378",
+        ],
+    ]
+    xlsx_bytes = _build_istat_xlsx(rows)
+    with respx.mock(assert_all_called=True) as mock:
+        mock.get(ISTAT_XLSX_URL).mock(return_value=httpx.Response(200, content=xlsx_bytes))
+        async with create_stateless_client() as client:
+            repo = IstatRepository(client, DiskCache(tmp_path))
+
+            bz = await repo.resolve_by_name_and_region("Bolzano", "P.A. Bolzano")
+            assert bz is not None
+            assert bz.codice_istat == "021008"
+
+            tn = await repo.resolve_by_name_and_region("Trento", "P.A. Trento")
+            assert tn is not None
+            assert tn.codice_istat == "022205"

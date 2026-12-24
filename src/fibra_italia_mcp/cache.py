@@ -15,6 +15,7 @@ from collections.abc import Awaitable, Callable, Collection, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Generic, TypeVar, cast
+from weakref import WeakKeyDictionary
 
 from pydantic import BaseModel
 
@@ -68,11 +69,26 @@ class DiskCache:
         self.cache_dir: Path = (
             Path(cache_dir).expanduser() if cache_dir is not None else resolve_default_cache_dir()
         )
-        self._inflight: dict[str, _InflightEntry] = {}
+        self._inflight: WeakKeyDictionary[asyncio.AbstractEventLoop, dict[str, _InflightEntry]] = (
+            WeakKeyDictionary()
+        )
+
+    def _get_loop_inflight(self) -> dict[str, _InflightEntry]:
+        """Return the single-flight map scoped to the currently running event loop."""
+        loop = asyncio.get_running_loop()
+        loop_map = self._inflight.get(loop)
+        if loop_map is None:
+            loop_map = {}
+            self._inflight[loop] = loop_map
+        return loop_map
 
     def _ensure_dir(self) -> Path:
         created = not self.cache_dir.exists()
         self.cache_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        geteuid = getattr(os, "geteuid", None)
+        if geteuid is None:
+            return self.cache_dir
+
         if created:
             os.chmod(self.cache_dir, 0o700)
             return self.cache_dir
@@ -80,13 +96,17 @@ class DiskCache:
         st = self.cache_dir.stat()
         is_sticky = bool(st.st_mode & 0o1000)
         is_world_writable = bool(st.st_mode & 0o002)
-        if st.st_uid == os.geteuid() and not is_sticky and not is_world_writable:
+        if st.st_uid == geteuid() and not is_sticky and not is_world_writable:
             os.chmod(self.cache_dir, 0o700)
         return self.cache_dir
 
-    def _resolve_key_path(self, key: str) -> Path:
+    @staticmethod
+    def _validate_key_name(key: str) -> None:
         if not key or key in {".", ".."} or ".." in key or not _VALID_KEY_RE.fullmatch(key):
             raise ValueError(f"Invalid cache key: {key!r}")
+
+    def _resolve_key_path(self, key: str) -> Path:
+        self._validate_key_name(key)
 
         base = self.cache_dir.resolve()
         candidate = (base / key).resolve()
@@ -96,12 +116,20 @@ class DiskCache:
 
     def get(self, key: str, ttl_seconds: float) -> tuple[bytes, bool, float] | None:
         """Read cached bytes atomically from a single open descriptor."""
-        path = self._resolve_key_path(key)
+        self._validate_key_name(key)
         try:
+            path = self._resolve_key_path(key)
             with path.open("rb") as f:
                 stat_result = os.fstat(f.fileno())
                 data = f.read()
         except FileNotFoundError:
+            return None
+        except OSError as exc:
+            logger.warning(
+                "Failed to read cache key %s from disk (%s); treating as cache miss",
+                key,
+                exc,
+            )
             return None
 
         age = max(0.0, time.time() - stat_result.st_mtime)
@@ -110,10 +138,18 @@ class DiskCache:
 
     def get_mtime_and_size(self, key: str) -> tuple[float, int] | None:
         """Return (st_mtime, st_size) for a cached key without reading its contents."""
-        path = self._resolve_key_path(key)
+        self._validate_key_name(key)
         try:
+            path = self._resolve_key_path(key)
             stat_result = path.stat()
         except FileNotFoundError:
+            return None
+        except OSError as exc:
+            logger.warning(
+                "Failed to stat cache key %s on disk (%s); treating as cache miss",
+                key,
+                exc,
+            )
             return None
         return stat_result.st_mtime, stat_result.st_size
 
@@ -134,7 +170,8 @@ class DiskCache:
                 tmp_file.write(data)
                 tmp_file.flush()
                 os.fsync(tmp_file.fileno())
-            os.chmod(tmp_path, 0o600)
+            if getattr(os, "geteuid", None) is not None:
+                os.chmod(tmp_path, 0o600)
             os.replace(tmp_path, target)
             tmp_path = None
         finally:
@@ -155,13 +192,14 @@ class DiskCache:
             (data, is_stale, stale_age_seconds) where stale_age_seconds is 0.0 when fresh.
         """
         # Validate key immediately before any I/O or task allocation
-        self._resolve_key_path(key)
+        self._validate_key_name(key)
 
         cached = await asyncio.to_thread(self.get, key, ttl_seconds)
         if cached is not None and not cached[1]:
             return cached[0], False, 0.0
 
-        entry = self._inflight.get(key)
+        inflight = self._get_loop_inflight()
+        entry = inflight.get(key)
         if entry is None or entry.task.done():
             holder: list[_InflightEntry] = []
 
@@ -197,13 +235,13 @@ class DiskCache:
                         )
                     return fresh, False, 0.0
                 finally:
-                    if holder and self._inflight.get(key) is holder[0]:
-                        self._inflight.pop(key, None)
+                    if holder and inflight.get(key) is holder[0]:
+                        inflight.pop(key, None)
 
             task = asyncio.create_task(_run_fetch())
             entry = _InflightEntry(task=task)
             holder.append(entry)
-            self._inflight[key] = entry
+            inflight[key] = entry
 
         entry.waiters += 1
         try:
@@ -214,8 +252,8 @@ class DiskCache:
                 if not entry.task.done():
                     entry.task.add_done_callback(_consume_task_exception)
                     entry.task.cancel()
-                if self._inflight.get(key) is entry:
-                    self._inflight.pop(key, None)
+                if inflight.get(key) is entry:
+                    inflight.pop(key, None)
 
 
 class TTLLRUCache(Generic[K, V]):

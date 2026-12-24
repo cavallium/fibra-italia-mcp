@@ -140,7 +140,7 @@ class TestCheckAddressFiberTool:
                 max_download_mbps=1000.0,
                 grid_20m_id="G20_MILANO_001",
                 coordinates=Coordinates(lat=45.464, lon=9.189),
-                data_date="05/10/2026",
+                data_date="2026-10-05",
             )
             mocks["connetti"].check_address.return_value = CivicSourceResult(
                 source="connetti_pnrr_1g",
@@ -282,8 +282,11 @@ class TestCheckAddressFiberTool:
                 None,
                 [],
                 [
-                    "Municipality 'Mestre' was not found in ISTAT anagrafica. "
-                    "If this is a frazione or locality, pass the parent administrative comune name."
+                    (
+                        "Municipality 'Mestre' was not found in ISTAT anagrafica. "
+                        "If this is a frazione or locality, pass the parent "
+                        "administrative comune name."
+                    )
                 ],
             )
 
@@ -897,16 +900,17 @@ class TestServerRound2Regressions:
         tmp_path: Any,
         milano_ref: MunicipalityRef,
     ) -> None:
-        """R2A-13: source fan-out receives remaining budget after _resolve_municipality."""
-        service, mocks = _make_fake_service(tmp_path, civic_timeout_seconds=0.12)
+        """R2A-13 & R3C-4: source fan-out receives remaining budget after _resolve_municipality."""
+        service, mocks = _make_fake_service(tmp_path, civic_timeout_seconds=0.25)
         try:
+            blocker = asyncio.Event()
 
             async def _slow_resolve(*_args: Any, **_kwargs: Any) -> Any:
-                await asyncio.sleep(0.07)
+                await asyncio.sleep(0.08)
                 return (milano_ref, [], [])
 
             async def _slow_source(*_args: Any, **_kwargs: Any) -> CivicSourceResult:
-                await asyncio.sleep(0.09)
+                await blocker.wait()
                 return CivicSourceResult(
                     source="agcom_visura_20m",
                     source_kind="institutional_grid_20m",
@@ -931,7 +935,7 @@ class TestServerRound2Regressions:
 
             resp = await service.check_address_fiber("Milano", "Via Torino", "2")
             assert resp.status == "ok"
-            # AGCOM slept 0.09s > ~0.05s remaining budget, so it must time out
+            # AGCOM blocked indefinitely against remaining ~0.17s budget, so it must time out
             assert resp.sources["agcom_visura_20m"].status == "error"
             assert "timed out" in (resp.sources["agcom_visura_20m"].error or "").lower()
             assert resp.sources["aruba_live"].status == "ok"
@@ -1123,3 +1127,122 @@ class TestServerRound2Regressions:
             assert not any("was not found in istat" in c.lower() for c in muni_resp.caveats)
         finally:
             await service.aclose()
+
+
+class TestServerRound3Regressions:
+    async def test_r3a11_gather_with_budget_empty_zero_and_tiny_timeout_wording(self) -> None:
+        """R3A-11 & R3D-7: empty dict, timeout<=0, and <0.05s exhausted budget wording."""
+        assert await _gather_with_budget({}, timeout=1.0) == {}
+
+        async def _never_runs() -> str:
+            return "nope"
+
+        outcomes_zero = await _gather_with_budget({"src": _never_runs()}, timeout=0.0)
+        assert outcomes_zero["src"][0] is None
+        assert isinstance(outcomes_zero["src"][1], TimeoutError)
+        assert "exhausted" in str(outcomes_zero["src"][1]).lower()
+
+        blocker = asyncio.Event()
+
+        async def _blocked() -> str:
+            await blocker.wait()
+            return "done"
+
+        outcomes_tiny = await _gather_with_budget({"src": _blocked()}, timeout=0.01)
+        assert outcomes_tiny["src"][0] is None
+        assert isinstance(outcomes_tiny["src"][1], TimeoutError)
+        msg = str(outcomes_tiny["src"][1])
+        assert "0.0s" not in msg
+        assert "exhausted" in msg.lower()
+
+    async def test_r3d7_resolve_municipality_exception_fallbacks(
+        self,
+        tmp_path: Any,
+    ) -> None:
+        """R3D-7: ISTAT and historic-code exceptions degrade gracefully."""
+        service, mocks = _make_fake_service(tmp_path)
+        try:
+            # 1. Primary ISTAT exception -> top-level error
+            mocks["istat"].resolve_municipality.side_effect = RuntimeError("ISTAT offline")
+            resp_err = await service.check_address_fiber("Milano", "Via Torino", "2")
+            assert resp_err.status == "error"
+            assert any("ISTAT offline" in c for c in resp_err.caveats)
+
+            muni_err = await service.get_municipality_coverage("Milano")
+            assert muni_err.status == "error"
+            assert any("ISTAT offline" in c for c in muni_err.caveats)
+
+            # 2. Historic Connetti lookup raises -> falls back to not_found
+            mocks["istat"].resolve_municipality.side_effect = None
+            mocks["istat"].resolve_municipality.return_value = (None, [], [])
+            mocks["connetti"].resolve_historic_code.side_effect = RuntimeError("Connetti err")
+            resp_hist_err = await service.get_municipality_coverage("090047")
+            assert resp_hist_err.status == "not_found"
+
+            # 3. ISTAT resolve_by_name_and_region raises -> falls back to not_found
+            mocks["connetti"].resolve_historic_code.side_effect = None
+            mocks["connetti"].resolve_historic_code.return_value = ("Olbia", "Sardegna")
+            mocks["istat"].resolve_by_name_and_region.side_effect = RuntimeError("Lookup err")
+            resp_name_err = await service.get_municipality_coverage("090047")
+            assert resp_name_err.status == "not_found"
+        finally:
+            await service.aclose()
+
+    async def test_r3d7_create_mcp_server_lifespan_and_ephemeral_cleanup(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Any,
+    ) -> None:
+        """R3D-7: lifespan manages service lifecycle and ephemeral tool calls close service."""
+        import fibra_italia_mcp.server as server_mod
+
+        created: list[FibraItaliaService] = []
+        closed: list[FibraItaliaService] = []
+
+        class _TrackedService(FibraItaliaService):
+            def __init__(self) -> None:
+                super().__init__(
+                    disk_cache=DiskCache(tmp_path / "ephemeral_cache"),
+                    istat=AsyncMock(),
+                    agcom=AsyncMock(),
+                    connetti=AsyncMock(),
+                    bul=AsyncMock(),
+                    aruba=AsyncMock(),
+                )
+                created.append(self)
+
+            async def aclose(self) -> None:
+                closed.append(self)
+                await super().aclose()
+
+        monkeypatch.setattr(server_mod, "FibraItaliaService", _TrackedService)
+
+        # 1. Lifespan with service=None creates and closes managed service
+        mcp_managed = create_mcp_server(service=None)
+        lifespan_fn = getattr(mcp_managed, "_lifespan", None)
+        if lifespan_fn is None:
+            lifespan_fn = getattr(getattr(mcp_managed, "settings", None), "lifespan", None)
+        if lifespan_fn is None:
+            lifespan_fn = getattr(getattr(mcp_managed, "_mcp_server", None), "lifespan", None)
+        assert lifespan_fn is not None
+
+        async with lifespan_fn(mcp_managed) as yielded_svc:
+            assert isinstance(yielded_svc, _TrackedService)
+            assert yielded_svc in created
+            assert yielded_svc not in closed
+        assert len(closed) == 1
+
+        # 2. Tool invocation without lifespan context creates & closes an ephemeral service
+        result = await mcp_managed.call_tool(
+            "check_address_fiber",
+            {"comune": "", "indirizzo": "Via Torino", "civico": "2"},
+        )
+        payload = extract_tool_payload(result)
+        assert payload["status"] == "invalid_input"
+        assert len(created) == 2
+        assert len(closed) == 2
+
+        # 3. Tool docstring updated to 4-to-6 digit ISTAT code (R3C-7)
+        tools = await mcp_managed.list_tools()
+        for tool in tools:
+            assert "4-to-6 digit ISTAT code" in (tool.description or "")

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import os
 from pathlib import Path
 
 import httpx
@@ -11,7 +10,6 @@ import pytest
 import respx
 
 from fibra_italia_mcp.cache import DiskCache
-from fibra_italia_mcp.models import MunicipalityRef
 from fibra_italia_mcp.normalization import CivicKey
 from fibra_italia_mcp.sources import create_stateless_client
 from fibra_italia_mcp.sources.bul import (
@@ -26,28 +24,18 @@ from fibra_italia_mcp.sources.connetti import (
     CONNETTI_LOTTI_URL,
     ConnettiClient,
 )
-
-ZOGNO_REF = MunicipalityRef(
-    codice_istat="016246",
-    comune="Zogno",
-    provincia="Bergamo",
-    sigla_provincia="BG",
-    regione="Lombardia",
-    codice_regione="03",
-    codice_catastale="M184",
+from tests.conftest import (
+    AOSTA_REF,
+    BOLZANO_REF,
+    OLBIA_REF,
+    ZOGNO_REF,
+    age_file,
+    make_municipality,
 )
 
-OLBIA_2026_REF = MunicipalityRef(
-    codice_istat="113017",
-    comune="Olbia",
-    provincia="Gallura Nord-Est Sardegna",
-    sigla_provincia="OT",
-    regione="Sardegna",
-    codice_regione="20",
-    codice_catastale="G015",
-)
+OLBIA_2026_REF = OLBIA_REF
 
-SETTEVILLE_MERGED_REF = MunicipalityRef(
+SETTEVILLE_MERGED_REF = make_municipality(
     codice_istat="025075",
     comune="Setteville",
     provincia="Belluno",
@@ -361,11 +349,6 @@ async def test_bul_empty_200_body_triggers_region_fallback(tmp_path: Path) -> No
     assert any("104017" in c for c in stats.caveats)
 
 
-def _age_file(path: Path, seconds: float) -> None:
-    old_mtime = os.path.getmtime(path) - seconds
-    os.utime(path, (old_mtime, old_mtime))
-
-
 async def test_connetti_invalid_csv_does_not_poison_cache_and_triggers_stale_if_error(
     tmp_path: Path,
 ) -> None:
@@ -376,7 +359,7 @@ async def test_connetti_invalid_csv_does_not_poison_cache_and_triggers_stale_if_
     civici_path = cache.put("connetti_comune_16246.csv", SAMPLE_ZOGNO_CIVICI_CSV.encode("utf-8"))
 
     for p in (comuni_path, lotti_path, civici_path):
-        _age_file(p, 48 * 3600)
+        age_file(p, 48 * 3600)
 
     with respx.mock(assert_all_called=True) as mock:
         mock.get(CONNETTI_COMUNI_URL).mock(
@@ -421,7 +404,7 @@ async def test_bul_invalid_json_or_empty_body_does_not_poison_cache_and_uses_sta
     valid_bytes = json.dumps(zogno_geojson).encode("utf-8")
     cache = DiskCache(tmp_path)
     city_path = cache.put("bul_city_16246.json", valid_bytes)
-    _age_file(city_path, 48 * 3600)
+    age_file(city_path, 48 * 3600)
 
     with respx.mock(assert_all_called=True) as mock:
         mock.get(BUL_CITY_URL.format(city_id="16246")).mock(
@@ -518,16 +501,8 @@ async def test_connetti_multi_region_lotti_pa_bolzano_trento_zero_civici_and_403
         "22205,Trento,Trentino-Alto Adige,04,10,5,0,0,0,0\n"
         "7003,Aosta,Valle d'Aosta,02,5,0,0,0,0,0\n"
     )
-    bolzano_ref = MunicipalityRef(
-        codice_istat="021008",
-        comune="Bolzano",
-        provincia="Bolzano/Bozen",
-        sigla_provincia="BZ",
-        regione="Trentino-Alto Adige/Südtirol",
-        codice_regione="04",
-        codice_catastale="A952",
-    )
-    trento_ref = MunicipalityRef(
+    bolzano_ref = BOLZANO_REF.model_copy(update={"comune": "Bolzano"})
+    trento_ref = make_municipality(
         codice_istat="022205",
         comune="Trento",
         provincia="Trento",
@@ -536,15 +511,7 @@ async def test_connetti_multi_region_lotti_pa_bolzano_trento_zero_civici_and_403
         codice_regione="04",
         codice_catastale="L378",
     )
-    aosta_ref = MunicipalityRef(
-        codice_istat="007003",
-        comune="Aosta",
-        provincia="Valle d'Aosta/Vallée d'Aoste",
-        sigla_provincia="AO",
-        regione="Valle d'Aosta/Vallée d'Aoste",
-        codice_regione="02",
-        codice_catastale="A326",
-    )
+    aosta_ref = AOSTA_REF
     with respx.mock(assert_all_called=True) as mock:
         mock.get(CONNETTI_COMUNI_URL).mock(return_value=httpx.Response(200, text=comuni_csv))
         mock.get(CONNETTI_LOTTI_URL).mock(return_value=httpx.Response(200, text=lotti_csv))
@@ -577,8 +544,8 @@ async def test_connetti_multi_region_lotti_pa_bolzano_trento_zero_civici_and_403
             assert tn_civic.status == "not_found"
 
 
-async def test_bul_live_italian_dates_and_malformed_work_progress(tmp_path: Path) -> None:
-    """R2D-1 & R2B-4: parse live Italian dates under work_progress.*.dates; guard bad types."""
+async def test_bul_live_dotnet_dates_and_malformed_work_progress(tmp_path: Path) -> None:
+    """R3D-2 & R2B-4: parse live US .NET month-first BUL dates under work_progress.*.dates."""
     live_geojson = {
         "type": "FeatureCollection",
         "features": [
@@ -591,11 +558,11 @@ async def test_bul_live_italian_dates_and_malformed_work_progress(tmp_path: Path
                         "fiber": {
                             "status": {"label": "Collaudato"},
                             "dates": {
-                                "data_prevista_avvio_lavori": "01/01/2021",
-                                "data_prevista_chiusura_lavori": "31/12/2022",
-                                "data_apertura_cantiere": "15/03/2021",
-                                "data_chiusura_cantiere": "10/05/2023",
-                                "data_prevista_operativita": "01/06/2023",
+                                "data_prevista_avvio_lavori": "1/1/2021 12:00:00 AM",
+                                "data_prevista_chiusura_lavori": "12/31/2022 12:00:00 AM",
+                                "data_apertura_cantiere": "1/19/2024 12:00:00 AM",
+                                "data_chiusura_cantiere": "7/6/2023 12:00:00 AM",
+                                "data_prevista_operativita": "6/1/2023 12:00:00 AM",
                             },
                         },
                         "wireless": {
@@ -603,9 +570,9 @@ async def test_bul_live_italian_dates_and_malformed_work_progress(tmp_path: Path
                             "dates": {
                                 "data_prevista_avvio_lavori": "2022-01-01",
                                 "data_prevista_chiusura_lavori": "30/06/2024",
-                                "data_effettiva_avvio_lavori": "05/02/2022",
+                                "data_effettiva_avvio_lavori": "2/5/2022 12:00:00 AM",
                                 "data_effettiva_chiusura_lavori": "-",
-                                "data_operativita": "01/09/2024",
+                                "data_operativita": "9/1/2024 12:00:00 AM",
                             },
                         },
                     },
@@ -638,8 +605,8 @@ async def test_bul_live_italian_dates_and_malformed_work_progress(tmp_path: Path
     assert stats.fiber_status == "Collaudato"
     assert stats.fiber_plan_start == "2021-01-01"
     assert stats.fiber_plan_end == "2022-12-31"
-    assert stats.fiber_actual_start == "2021-03-15"
-    assert stats.fiber_actual_end == "2023-05-10"
+    assert stats.fiber_actual_start == "2024-01-19"
+    assert stats.fiber_actual_end == "2023-07-06"
     assert stats.fiber_operability_date == "2023-06-01"
     assert stats.wireless_plan_start == "2022-01-01"
     assert stats.wireless_plan_end == "2024-06-30"
@@ -665,15 +632,7 @@ async def test_bul_bilingual_region_aliases_and_cached_alias_fallback_on_503(
     tmp_path: Path,
 ) -> None:
     """R2B-14 & R2B-15: bilingual names, region aliases, cached city_id fallback on 503."""
-    bolzano_ref = MunicipalityRef(
-        codice_istat="021008",
-        comune="Bolzano",
-        provincia="Bolzano/Bozen",
-        sigla_provincia="BZ",
-        regione="Trentino-Alto Adige/Südtirol",
-        codice_regione="04",
-        codice_catastale="A952",
-    )
+    bolzano_ref = BOLZANO_REF.model_copy(update={"comune": "Bolzano"})
     bz_geojson = {
         "type": "FeatureCollection",
         "features": [
@@ -802,7 +761,7 @@ async def test_r2cr1_non_taa_municipalities_with_bolzano_or_trento_in_name_get_o
         "3022,Bolzano Novarese,Piemonte,01,8,2,0,0,0,0\n"
         "61094,Trentola Ducenta,Campania,15,20,10,0,0,0,0\n"
     )
-    bolzano_vicentino_ref = MunicipalityRef(
+    bolzano_vicentino_ref = make_municipality(
         codice_istat="024013",
         comune="Bolzano Vicentino",
         provincia="Vicenza",
@@ -811,7 +770,7 @@ async def test_r2cr1_non_taa_municipalities_with_bolzano_or_trento_in_name_get_o
         codice_regione="05",
         codice_catastale="A954",
     )
-    bolzano_novarese_ref = MunicipalityRef(
+    bolzano_novarese_ref = make_municipality(
         codice_istat="003022",
         comune="Bolzano Novarese",
         provincia="Novara",
@@ -820,7 +779,7 @@ async def test_r2cr1_non_taa_municipalities_with_bolzano_or_trento_in_name_get_o
         codice_regione="01",
         codice_catastale="A953",
     )
-    trentola_ducenta_ref = MunicipalityRef(
+    trentola_ducenta_ref = make_municipality(
         codice_istat="061094",
         comune="Trentola Ducenta",
         provincia="Caserta",
@@ -909,3 +868,495 @@ async def test_r2cr2_connetti_street_match_score_arabic_roman_prepositions_dug_a
             assert res_prio.status == "ok"
             assert res_prio.ftth_status == "available"
             assert res_prio.details["codice_univoco"] == "U_FUZZY_HIGH"
+
+
+async def test_r3d4_connetti_calabria_multi_lot_preserved_and_constituents_indexed(
+    tmp_path: Path,
+) -> None:
+    """R3D-4: Calabria '5 & 11' is preserved verbatim and both '5' and '11' resolve."""
+    lotti_csv = (
+        "lotto,istatRegione,regione,operatore,valore,obiettivo\n"
+        "5 & 11,18,Calabria,FiberCop S.p.A.,200000000,90000\n"
+    )
+    comuni_csv = (
+        "procom2021,comune,regione,istatRegione,"
+        "piano-italia-1-giga_connesso,piano-italia-1-giga_in-esecuzione,"
+        "piano-italia-1-giga_in-progettazione,piano-italia-1-giga_da-bando,"
+        "piano-italia-1-giga_attivo,piano-italia-1-giga_annullato\n"
+        "80063,Reggio di Calabria,Calabria,18,100,20,10,0,0,5\n"
+    )
+    civici_csv = (
+        "pianoKey,codiceUnivoco,lotto,regione,provincia,comune,procom2021,"
+        "denominazione,categoria,indirizzo,stato,statoEsitoWalkin,"
+        "dataAttivazione,istatRegione,indirizzoFull,statoOperativo1G\n"
+        "piano-italia-1-giga,U11,11,Calabria,RC,Reggio di Calabria,80063,,,CORSO GARIBALDI 1,"
+        "Connesso,Esistente,2026-06-01,18,CORSO GARIBALDI 1 REGGIO DI CALABRIA RC,Vendibile\n"
+    )
+    rc_ref = make_municipality(
+        codice_istat="080063",
+        comune="Reggio di Calabria",
+        provincia="Reggio Calabria",
+        sigla_provincia="RC",
+        regione="Calabria",
+        codice_regione="18",
+        codice_catastale="H224",
+    )
+    with respx.mock(assert_all_called=True) as mock:
+        mock.get(CONNETTI_COMUNI_URL).mock(return_value=httpx.Response(200, text=comuni_csv))
+        mock.get(CONNETTI_LOTTI_URL).mock(return_value=httpx.Response(200, text=lotti_csv))
+        mock.get(CONNETTI_COMUNE_CIVICI_URL.format(procom="80063")).mock(
+            return_value=httpx.Response(200, text=civici_csv)
+        )
+        async with create_stateless_client() as client:
+            connetti = ConnettiClient(client, DiskCache(tmp_path))
+            stats, _ = await connetti.get_municipality_stats(rc_ref)
+            assert stats.status == "ok"
+            assert stats.lot_id == "5 & 11"
+            assert stats.assigned_operator == "FiberCop"
+
+            # Constituent lot "11" in per-comune CSV must also resolve directly to FiberCop
+            civic = await connetti.check_address(rc_ref, "Corso Garibaldi", CivicKey("1"))
+            assert civic.status == "ok"
+            assert civic.wholesalers == ["FiberCop"]
+            assert civic.details["lotto"] == "11"
+
+
+async def test_r3d5_connetti_mislabeled_san_teodoro_trusts_istat_and_preserves_sardegna_row(
+    tmp_path: Path,
+) -> None:
+    """R3D-5: San Teodoro (ME, 083090) resolves Sicilia lot + caveat; Sardegna picks 090092."""
+    lotti_csv = (
+        "lotto,istatRegione,regione,operatore,valore,obiettivo\n"
+        "1,20,Sardegna,FiberCop S.p.A.,120000000,60000\n"
+        "8,19,Sicilia,Open Fiber S.p.A.,250000000,120000\n"
+    )
+    # Intentionally place mislabeled 083090 AFTER valid Sardinian 090092 to test collision handling!
+    comuni_csv = (
+        "procom2021,comune,regione,istatRegione,"
+        "piano-italia-1-giga_connesso,piano-italia-1-giga_in-esecuzione,"
+        "piano-italia-1-giga_in-progettazione,piano-italia-1-giga_da-bando,"
+        "piano-italia-1-giga_attivo,piano-italia-1-giga_annullato\n"
+        "90092,SAN TEODORO,SARDEGNA,20,246,50,10,0,0,4\n"
+        "83090,SAN TEODORO,SARDEGNA,20,0,0,0,0,0,0\n"
+    )
+    san_teodoro_me = make_municipality(
+        codice_istat="083090",
+        comune="San Teodoro",
+        provincia="Messina",
+        sigla_provincia="ME",
+        regione="Sicilia",
+        codice_regione="19",
+        codice_catastale="I328",
+    )
+    san_teodoro_ot = make_municipality(
+        codice_istat="113022",
+        comune="San Teodoro",
+        provincia="Gallura Nord-Est Sardegna",
+        sigla_provincia="OT",
+        regione="Sardegna",
+        codice_regione="20",
+        codice_catastale="I329",
+    )
+    with respx.mock(assert_all_called=True) as mock:
+        mock.get(CONNETTI_COMUNI_URL).mock(return_value=httpx.Response(200, text=comuni_csv))
+        mock.get(CONNETTI_LOTTI_URL).mock(return_value=httpx.Response(200, text=lotti_csv))
+        async with create_stateless_client() as client:
+            connetti = ConnettiClient(client, DiskCache(tmp_path))
+
+            me_stats, _ = await connetti.get_municipality_stats(san_teodoro_me)
+            assert me_stats.status == "ok"
+            assert me_stats.lot_id == "8"
+            assert me_stats.assigned_operator == "Open Fiber"
+            assert any("region" in c.lower() and "083090" in c for c in me_stats.caveats)
+
+            ot_stats, ot_procom = await connetti.get_municipality_stats(san_teodoro_ot)
+            assert ot_stats.status == "ok"
+            assert ot_procom == "90092"
+            assert ot_stats.procom_2021 == "090092"
+            assert ot_stats.civici_connessi == 246
+            assert ot_stats.lot_id == "1"
+            assert ot_stats.assigned_operator == "FiberCop"
+
+
+async def test_r3b11_r3b14_connetti_bilingual_lotti_ambiguity_and_lotti_failure_isolation(
+    tmp_path: Path,
+) -> None:
+    """R3B-11, R3B-14, R3B-8: bilingual '/', ambiguous istatReg, lotti 503, no _pending."""
+    lotti_csv = (
+        "lotto,istatRegione,regione,operatore,valore,obiettivo\n"
+        "5,04,P.A. di Bolzano,FiberCop S.p.A.,50000000,10000\n"
+        "6,04,Trentino-Alto Adige/Südtirol,Open Fiber S.p.A.,60000000,12000\n"
+        "13,03,Lombardia,Open Fiber S.p.A.,100000000,50000\n"
+        "14,03,Lombardia,FiberCop S.p.A.,100000000,50000\n"
+    )
+    comuni_csv = (
+        "procom2021,comune,regione,istatRegione,"
+        "piano-italia-1-giga_connesso,piano-italia-1-giga_in-esecuzione,"
+        "piano-italia-1-giga_in-progettazione,piano-italia-1-giga_da-bando,"
+        "piano-italia-1-giga_attivo,piano-italia-1-giga_annullato\n"
+        "21008,Bolzano,Trentino-Alto Adige,04,10,0,0,0,0,0\n"
+        "16246,Zogno,Lombardia,03,1.234,0,0,0,0,0\n"
+    )
+    with respx.mock(assert_all_called=True) as mock:
+        mock.get(CONNETTI_COMUNI_URL).mock(return_value=httpx.Response(200, text=comuni_csv))
+        mock.get(CONNETTI_LOTTI_URL).mock(return_value=httpx.Response(200, text=lotti_csv))
+        async with create_stateless_client() as client:
+            connetti = ConnettiClient(client, DiskCache(tmp_path / "lotti"))
+            # R3B-8: no _pending_* attributes
+            assert not hasattr(connetti, "_pending_comuni")
+            assert not hasattr(connetti, "_pending_lotti")
+            assert not hasattr(connetti, "_pending_civici")
+
+            # 'Trentino-Alto Adige/Südtirol' must NOT overwrite 'pa bolzano'
+            bz_stats, _ = await connetti.get_municipality_stats(BOLZANO_REF)
+            assert bz_stats.lot_id == "5"
+            assert bz_stats.assigned_operator == "FiberCop"
+
+            # Ambiguous Lombardia (2 distinct lots for istatReg 03) must NOT pick last row
+            zogno_stats, _ = await connetti.get_municipality_stats(ZOGNO_REF)
+            assert zogno_stats.assigned_operator is None
+            # R3B-13: Italian thousands dot "1.234" parsed as 1234
+            assert zogno_stats.civici_connessi == 1234
+
+    # R3B-14: transient lotti-1g.csv 503 does not kill comuni stats or per-comune civic lookup
+    with respx.mock(assert_all_called=True) as mock:
+        mock.get(CONNETTI_COMUNI_URL).mock(return_value=httpx.Response(200, text=SAMPLE_COMUNI_CSV))
+        mock.get(CONNETTI_LOTTI_URL).mock(return_value=httpx.Response(503))
+        mock.get(CONNETTI_COMUNE_CIVICI_URL.format(procom="16246")).mock(
+            return_value=httpx.Response(200, text=SAMPLE_ZOGNO_CIVICI_CSV)
+        )
+        async with create_stateless_client() as client:
+            connetti = ConnettiClient(client, DiskCache(tmp_path / "lotti503"))
+            stats, procom = await connetti.get_municipality_stats(ZOGNO_REF)
+            assert stats.status == "ok"
+            assert procom == "16246"
+            assert stats.assigned_operator is None
+            assert any("lotti" in c.lower() for c in stats.caveats)
+
+            civic = await connetti.check_address(ZOGNO_REF, "Via Ripa", CivicKey("1"))
+            assert civic.status == "ok"
+            assert civic.ftth_status == "available"
+            assert civic.wholesalers == []
+
+
+def test_r3b12_r3b13_connetti_strip_trailing_locality_and_parse_int() -> None:
+    """R3B-12 & R3B-13: accented/apostrophized comuni, safe CAP strip, Italian int & inf."""
+    from fibra_italia_mcp.sources.connetti import _parse_int, _strip_trailing_locality
+
+    assert (
+        _strip_trailing_locality("VIA ROMA 10 FORLI FC", comune="Forlì", provincia_sigla="FC")
+        == "VIA ROMA 10"
+    )
+    assert (
+        _strip_trailing_locality("VIA ROMA 10 L AQUILA AQ", comune="L'Aquila", provincia_sigla="AQ")
+        == "VIA ROMA 10"
+    )
+    assert (
+        _strip_trailing_locality("VIA ROMA 10 L'AQUILA AQ", comune="L'Aquila", provincia_sigla="AQ")
+        == "VIA ROMA 10"
+    )
+    # Must NOT strip a trailing 5-digit number when no comma/locality and no preceding civic
+    assert (
+        _strip_trailing_locality("VIA ROMA 12345", comune="Zogno", provincia_sigla="BG")
+        == "VIA ROMA 12345"
+    )
+    assert (
+        _strip_trailing_locality("VIA ROMA 10 24019", comune="Zogno", provincia_sigla="BG")
+        == "VIA ROMA 10"
+    )
+
+    assert _parse_int("1.234") == 1234
+    assert _parse_int("inf") == 0
+    assert _parse_int("NaN") == 0
+
+
+async def test_r3d6_r3c8_bul_pa_bolzano_trento_and_aosta_region_routing(tmp_path: Path) -> None:
+    """R3D-6 & R3C-8: live BUL omits region 4 -> Bolzano routes to 4, Trento to 21, Aosta to 2."""
+    live_like_regions = [
+        {"id": 2, "name": "Val d'Aosta"},
+        {"id": 21, "name": "Trentino-Alto Adige"},
+    ]
+    trento_ref = make_municipality(
+        codice_istat="022205",
+        comune="Trento",
+        provincia="Trento",
+        sigla_provincia="TN",
+        regione="Trentino-Alto Adige/Südtirol",
+        codice_regione="04",
+        codice_catastale="L378",
+    )
+    with respx.mock(assert_all_called=True) as mock:
+        mock.get(BUL_REGIONS_URL).mock(return_value=httpx.Response(200, json=live_like_regions))
+        # Bolzano -> primary 21008 404 -> routes to region_id="4" (even though /regions omits 4!)
+        mock.get(BUL_CITY_URL.format(city_id="21008")).mock(return_value=httpx.Response(404))
+        mock.get(BUL_REGION_CITIES_URL.format(region_id="4")).mock(
+            return_value=httpx.Response(200, json=[{"city_id": 210081, "name": "Bolzano/Bozen"}])
+        )
+        mock.get(BUL_CITY_URL.format(city_id="210081")).mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "type": "Feature",
+                    "properties": {"work_progress": {"fiber": {"status": "Terminato"}}},
+                },
+            )
+        )
+        # Trento -> primary 22205 404 -> routes to region_id="21"
+        mock.get(BUL_CITY_URL.format(city_id="22205")).mock(return_value=httpx.Response(404))
+        mock.get(BUL_REGION_CITIES_URL.format(region_id="21")).mock(
+            return_value=httpx.Response(200, json=[{"city_id": 222051, "name": "Trento"}])
+        )
+        mock.get(BUL_CITY_URL.format(city_id="222051")).mock(
+            return_value=httpx.Response(
+                200,
+                json={"properties": {"work_progress": {"fiber": {"status": "In esecuzione"}}}},
+            )
+        )
+        # Aosta -> primary 7003 404 -> matches "Val d'Aosta" (region_id="2")
+        mock.get(BUL_CITY_URL.format(city_id="7003")).mock(return_value=httpx.Response(404))
+        mock.get(BUL_REGION_CITIES_URL.format(region_id="2")).mock(
+            return_value=httpx.Response(200, json=[{"city_id": 70031, "name": "Aosta"}])
+        )
+        mock.get(BUL_CITY_URL.format(city_id="70031")).mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "city_id": 70031,
+                    "people_data": {"ui": 500},
+                    "work_progress": {
+                        "fiber": {"status": "Collaudato", "all_status": ["A", "B"]},
+                        "wireless": {"status": "-", "all_status": []},
+                    },
+                },
+            )
+        )
+
+        async with create_stateless_client() as client:
+            bul = BulClient(client, DiskCache(tmp_path))
+
+            bz = await bul.get_municipality_stats(BOLZANO_REF)
+            assert bz.status == "ok"
+            assert bz.bul_city_id == "210081"
+            assert bz.fiber_status == "Terminato"
+
+            tn = await bul.get_municipality_stats(trento_ref)
+            assert tn.status == "ok"
+            assert tn.bul_city_id == "222051"
+            assert tn.fiber_status == "In esecuzione"
+
+            ao = await bul.get_municipality_stats(AOSTA_REF)
+            assert ao.status == "ok"
+            assert ao.bul_city_id == "70031"
+            assert ao.fiber_status == "Collaudato"
+            assert ao.wireless_status is None
+            assert ao.details["people_data"] == {"ui": 500}
+            assert ao.details["fiber_all_status"] == ["A", "B"]
+
+
+async def test_r3b9_bul_stale_alias_evicted_and_falls_through(tmp_path: Path) -> None:
+    """R3B-9: stale cached _resolved_city_ids alias returning 404/empty is evicted & re-resolved."""
+    cache = DiskCache(tmp_path)
+    with respx.mock(assert_all_called=True) as mock:
+        # Stale alias 90047 returns 404 -> must evict and fall through to primary 113017 -> 200!
+        mock.get(BUL_CITY_URL.format(city_id="90047")).mock(return_value=httpx.Response(404))
+        mock.get(BUL_CITY_URL.format(city_id="113017")).mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "type": "FeatureCollection",
+                    "features": [
+                        {
+                            "properties": {
+                                "city_id": 113017,
+                                "work_progress": {"fiber": {"status": "Terminato"}},
+                            }
+                        }
+                    ],
+                },
+            )
+        )
+        async with create_stateless_client() as client:
+            bul = BulClient(client, cache)
+            bul._set_resolved_city_id(OLBIA_2026_REF.codice_istat, "90047")
+            stats = await bul.get_municipality_stats(OLBIA_2026_REF)
+
+    assert stats.status == "ok"
+    assert stats.bul_city_id == "113017"
+    assert bul._get_resolved_city_id(OLBIA_2026_REF.codice_istat) is None
+
+
+def test_r3b10_bul_pcn_status_priority_nested_recursion_and_sentinels() -> None:
+    """R3B-10: status/stato prioritized over name, nested dict unwrapped, sentinels -> None."""
+    from fibra_italia_mcp.sources.bul import _clean_status, _clean_str, _extract_pcn_status
+
+    assert _clean_str("-") is None
+    assert _clean_str("--") is None
+    assert _clean_str("N/A") is None
+    assert _clean_str("na") is None
+    assert _clean_str("null") is None
+    assert _clean_str("None") is None
+
+    # Must pick "status" instead of "name"
+    assert _extract_pcn_status({"name": "PCN Zogno", "status": "Terminato"}) == "Terminato"
+    # Recursive dict unwrapping
+    assert (
+        _extract_pcn_status({"name": "PCN Zogno", "status": {"label": "In collaudo"}})
+        == "In collaudo"
+    )
+    # Sentinel in higher-priority key falls through to real status
+    assert _clean_status({"status": "-", "stato": "Operativo"}) == "Operativo"
+    assert _extract_pcn_status([{"status": "N/A"}, {"stato": "Attivo"}]) == "Attivo"
+    assert _extract_pcn_status({"status": "N/A"}) is None
+
+
+async def test_r3d7_bul_cached_region_corrupt_stale_and_bounded_alias_cache(
+    tmp_path: Path,
+) -> None:
+    """R3D-7 & R3B-9: cached-region fallback edge cases, stale caveats, and bounded LRU aliases."""
+    from fibra_italia_mcp.sources.bul import _RESOLVED_CITY_IDS_MAXSIZE
+
+    cache = DiskCache(tmp_path)
+    # Seed corrupt cached regions JSON -> primary 503 must propagate cleanly as status='error'
+    cache.put("bul_regions.json", b"not-valid-json")
+    with respx.mock(assert_all_called=True) as mock:
+        mock.get(BUL_CITY_URL.format(city_id="113017")).mock(return_value=httpx.Response(503))
+        async with create_stateless_client() as client:
+            bul = BulClient(client, cache)
+            err_stats = await bul.get_municipality_stats(OLBIA_2026_REF)
+    assert err_stats.status == "error"
+
+    # Seed aged regions + region cities cache -> 503 on both yields stale caveats & ok stats
+    cache2 = DiskCache(tmp_path / "stale_dirs")
+    reg_p = cache2.put(
+        "bul_regions.json",
+        json.dumps({"regions": [{"id": 20, "name": "Sardegna"}]}).encode("utf-8"),
+    )
+    cit_p = cache2.put(
+        "bul_region_20_cities.json",
+        json.dumps({"cities": [{"city_id": 90047, "name": "Olbia"}]}).encode("utf-8"),
+    )
+    age_file(reg_p, 48 * 3600)
+    age_file(cit_p, 48 * 3600)
+
+    with respx.mock(assert_all_called=True) as mock:
+        mock.get(BUL_CITY_URL.format(city_id="113017")).mock(return_value=httpx.Response(404))
+        mock.get(BUL_REGIONS_URL).mock(return_value=httpx.Response(503))
+        mock.get(BUL_REGION_CITIES_URL.format(region_id="20")).mock(
+            return_value=httpx.Response(503)
+        )
+        mock.get(BUL_CITY_URL.format(city_id="90047")).mock(
+            return_value=httpx.Response(
+                200,
+                json={"properties": {"work_progress": {"fiber": {"status": "Terminato"}}}},
+            )
+        )
+        async with create_stateless_client() as client:
+            bul2 = BulClient(client, cache2)
+            s1 = await bul2.get_municipality_stats(OLBIA_2026_REF)
+            # Second call hits cached alias 90047 directly without hitting 113017 again!
+            s2 = await bul2.get_municipality_stats(OLBIA_2026_REF)
+
+            # Bounded LRU cap enforcement on _resolved_city_ids
+            for idx in range(_RESOLVED_CITY_IDS_MAXSIZE + 25):
+                bul2._set_resolved_city_id(f"{idx:06d}", str(idx))
+            assert len(bul2._resolved_city_ids) == _RESOLVED_CITY_IDS_MAXSIZE
+
+    assert s1.status == "ok"
+    assert s1.bul_city_id == "90047"
+    assert any("regions index" in c.lower() and "stale" in c.lower() for c in s1.caveats)
+    assert any("region 20 cities" in c.lower() and "stale" in c.lower() for c in s1.caveats)
+    assert s2.status == "ok"
+    assert s2.bul_city_id == "90047"
+
+
+async def test_r3cr2_connetti_taa_pa_region_compatibility_and_cross_pa_mismatch(
+    tmp_path: Path,
+) -> None:
+    """R3-CR2: P.A. Bolzano/Trento compatible with TAA when matching PA; cross-PA flags mismatch."""
+    lotti_csv = (
+        "lotto,istatRegione,regione,operatore,valore,obiettivo\n"
+        "5,04,P.A. Bolzano,FiberCop S.p.A.,50000000,10000\n"
+        "6,04,P.A. Trento,Open Fiber S.p.A.,60000000,12000\n"
+    )
+    comuni_csv = (
+        "procom2021,comune,regione,istatRegione,lotto,"
+        "piano-italia-1-giga_connesso,piano-italia-1-giga_in-esecuzione,"
+        "piano-italia-1-giga_in-progettazione,piano-italia-1-giga_da-bando,"
+        "piano-italia-1-giga_attivo,piano-italia-1-giga_annullato\n"
+        "21008,Bolzano,P.A. Bolzano,04,5,10,0,0,0,0,0\n"
+        "22205,Trento,P.A. Trento,04,6,20,0,0,0,0,0\n"
+        # Mislabeled: Merano (BZ) listed under P.A. Trento with Trento's lot 6
+        "21051,Merano,P.A. Trento,04,6,5,0,0,0,0,0\n"
+    )
+    trento_ref = make_municipality(
+        codice_istat="022205",
+        comune="Trento",
+        provincia="Trento",
+        sigla_provincia="TN",
+        regione="Trentino-Alto Adige/Südtirol",
+        codice_regione="04",
+        codice_catastale="L378",
+    )
+    merano_ref = make_municipality(
+        codice_istat="021051",
+        comune="Merano",
+        provincia="Bolzano/Bozen",
+        sigla_provincia="BZ",
+        regione="Trentino-Alto Adige/Südtirol",
+        codice_regione="04",
+        codice_catastale="F132",
+    )
+    with respx.mock(assert_all_called=True) as mock:
+        mock.get(CONNETTI_COMUNI_URL).mock(return_value=httpx.Response(200, text=comuni_csv))
+        mock.get(CONNETTI_LOTTI_URL).mock(return_value=httpx.Response(200, text=lotti_csv))
+        async with create_stateless_client() as client:
+            connetti = ConnettiClient(client, DiskCache(tmp_path))
+
+            # Matching PA Bolzano -> NO region mismatch caveat
+            bz_stats, _ = await connetti.get_municipality_stats(BOLZANO_REF)
+            assert bz_stats.status == "ok"
+            assert bz_stats.lot_id == "5"
+            assert bz_stats.assigned_operator == "FiberCop"
+            assert not any("conflicting with istat region" in c.lower() for c in bz_stats.caveats)
+
+            # Matching PA Trento -> NO region mismatch caveat
+            tn_stats, _ = await connetti.get_municipality_stats(trento_ref)
+            assert tn_stats.status == "ok"
+            assert tn_stats.lot_id == "6"
+            assert tn_stats.assigned_operator == "Open Fiber"
+            assert not any("conflicting with istat region" in c.lower() for c in tn_stats.caveats)
+
+            # Cross-PA mismatch: Merano (BZ) labeled P.A. Trento -> flags mismatch & resolves lot 5
+            merano_stats, _ = await connetti.get_municipality_stats(merano_ref)
+            assert merano_stats.status == "ok"
+            assert merano_stats.lot_id == "5"
+            assert merano_stats.assigned_operator == "FiberCop"
+            assert any("conflicting with istat region" in c.lower() for c in merano_stats.caveats)
+
+
+def test_r3cr3_connetti_nfd_combining_marks_in_token_spans_and_locality_strip() -> None:
+    """R3-CR3: NFD combining marks stay inside their token in spans & locality stripping."""
+    from fibra_italia_mcp.sources.connetti import (
+        _extract_normalized_token_spans,
+        _strip_trailing_locality,
+    )
+
+    assert _extract_normalized_token_spans("Forli\u0300") == [(0, 6, "forli")]
+    assert _extract_normalized_token_spans("Valle\u0301e") == [(0, 7, "vallee")]
+
+    assert (
+        _strip_trailing_locality(
+            "VIA ROMA 10 FORLI\u0300 FC",
+            comune="Forlì",
+            provincia_sigla="FC",
+        )
+        == "VIA ROMA 10"
+    )
+    assert (
+        _strip_trailing_locality(
+            "VIA ROMA 10 VALLE\u0301E D'AOSTE AO",
+            comune="Vallée d'Aoste",
+            provincia_sigla="AO",
+        )
+        == "VIA ROMA 10"
+    )

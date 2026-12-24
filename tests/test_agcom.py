@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import os
 from pathlib import Path
 
 import httpx
@@ -11,7 +10,6 @@ import pytest
 import respx
 
 from fibra_italia_mcp.cache import DiskCache, TTLLRUCache
-from fibra_italia_mcp.models import MunicipalityRef
 from fibra_italia_mcp.normalization import CivicKey
 from fibra_italia_mcp.sources import create_stateless_client
 from fibra_italia_mcp.sources.agcom import (
@@ -22,28 +20,18 @@ from fibra_italia_mcp.sources.agcom import (
     AGCOM_SUGGEST_URL,
     AgcomClient,
 )
-
-MILANO_REF = MunicipalityRef(
-    codice_istat="015146",
-    comune="Milano",
-    provincia="Milano",
-    sigla_provincia="MI",
-    regione="Lombardia",
-    codice_regione="03",
-    codice_catastale="F205",
+from tests.conftest import (
+    BOLZANO_REF,
+    FIRENZE_REF,
+    MILANO_REF,
+    OLBIA_REF,
+    ROMA_REF,
+    ZOGNO_REF,
+    age_file,
+    make_municipality,
 )
 
-OLBIA_REF = MunicipalityRef(
-    codice_istat="113017",
-    comune="Olbia",
-    provincia="Gallura Nord-Est Sardegna",
-    sigla_provincia="OT",
-    regione="Sardegna",
-    codice_regione="20",
-    codice_catastale="G015",
-)
-
-GENOVA_REF = MunicipalityRef(
+GENOVA_REF = make_municipality(
     codice_istat="010025",
     comune="Genova",
     provincia="Genova",
@@ -124,11 +112,6 @@ async def test_agcom_municipal_paginated_discovery_utf8_bom_and_italian_decimals
     assert stats.ftth_grid_20m_cells == 118000
 
 
-def _age_file(path: Path, seconds: float) -> None:
-    old_mtime = os.path.getmtime(path) - seconds
-    os.utime(path, (old_mtime, old_mtime))
-
-
 async def test_agcom_municipal_cp1252_fallback_and_stale_if_error(tmp_path: Path) -> None:
     cp1252_csv = (
         "Regione;Provincia;Comune;pro_com;Celle 20m x 20m raggiunte;"
@@ -145,7 +128,7 @@ async def test_agcom_municipal_cp1252_fallback_and_stale_if_error(tmp_path: Path
         "agcom_reportistica_comuni_meta.json",
         json.dumps({"title": "Reportistica 251231 Comuni", "data_date": "2025-12-31"}).encode(),
     )
-    _age_file(csv_path, 48 * 3600)
+    age_file(csv_path, 48 * 3600)
 
     with respx.mock(assert_all_called=True) as mock:
         mock.get(AGCOM_ARCGIS_SEARCH_URL).mock(return_value=httpx.Response(503))
@@ -478,8 +461,11 @@ async def test_agcom_visura_matches_red_civic_and_fwa_only_point_geometry(
                 },
             )
         )
-        mock.get(AGCOM_GRID20_QUERY_URL).mock(
-            return_value=httpx.Response(
+        grid_params_seen: list[dict[str, str]] = []
+
+        def _grid_point_handler(request: httpx.Request) -> httpx.Response:
+            grid_params_seen.append(dict(request.url.params.items()))
+            return httpx.Response(
                 200,
                 json={
                     "features": [
@@ -498,7 +484,8 @@ async def test_agcom_visura_matches_red_civic_and_fwa_only_point_geometry(
                     ]
                 },
             )
-        )
+
+        mock.get(AGCOM_GRID20_QUERY_URL).mock(side_effect=_grid_point_handler)
 
         async with create_stateless_client() as client:
             agcom = AgcomClient(client, DiskCache(tmp_path))
@@ -508,6 +495,12 @@ async def test_agcom_visura_matches_red_civic_and_fwa_only_point_geometry(
                 CivicKey("10", "", "R"),
             )
 
+    assert len(grid_params_seen) == 1
+    assert "where" not in grid_params_seen[0]
+    assert grid_params_seen[0]["geometryType"] == "esriGeometryPoint"
+    assert grid_params_seen[0]["inSR"] == "4326"
+    assert grid_params_seen[0]["spatialRel"] == "esriSpatialRelIntersects"
+    assert json.loads(grid_params_seen[0]["geometry"]) == {"x": 8.936, "y": 44.407}
     assert res.status == "ok"
     assert res.ftth_status == "unavailable"
     assert res.best_technology == "FWA"
@@ -628,7 +621,7 @@ async def test_agcom_municipal_corrupt_csv_does_not_poison_cache_or_meta(
     ).encode("utf-8")
     csv_path = cache.put("agcom_reportistica_comuni.csv", valid_bytes)
     meta_path = cache.put("agcom_reportistica_comuni_meta.json", valid_meta)
-    _age_file(csv_path, 48 * 3600)
+    age_file(csv_path, 48 * 3600)
 
     search_payload = {
         "total": 1,
@@ -883,7 +876,7 @@ async def test_agcom_municipal_no_double_parse_warm_skip_and_atomic_stale_meta(
 
             # Age cached CSV beyond TTL so refresh runs, discovers 2026-09-30, then 503s
             csv_path = cache._resolve_key_path("agcom_reportistica_comuni.csv")
-            _age_file(csv_path, 48 * 3600)
+            age_file(csv_path, 48 * 3600)
 
             s3 = await agcom.get_municipality_stats(MILANO_REF)
             assert s3.status == "ok"
@@ -960,15 +953,7 @@ async def test_agcom_bilingual_bolzano_stage3_preslash_retry_and_nested_grid_id(
     tmp_path: Path,
 ) -> None:
     """R2D-2 & R2D-6: Bolzano/Bozen retries pre-slash Stage 3, accepts bilingual City & AgcomIds."""
-    bolzano_ref = MunicipalityRef(
-        codice_istat="021008",
-        comune="Bolzano",
-        provincia="Bolzano/Bozen",
-        sigla_provincia="BZ",
-        regione="Trentino-Alto Adige/Südtirol",
-        codice_regione="04",
-        codice_catastale="A952",
-    )
+    bolzano_ref = BOLZANO_REF.model_copy(update={"comune": "Bolzano"})
     sent_texts: list[str] = []
 
     def _suggest_handler(request: httpx.Request) -> httpx.Response:
@@ -1127,8 +1112,11 @@ async def test_agcom_stage2_variants_and_stage3_base_number_retry(tmp_path: Path
                 },
             )
         )
-        mock.get(AGCOM_GRID20_QUERY_URL).mock(
-            return_value=httpx.Response(
+        grid_params_seen: list[dict[str, str]] = []
+
+        def _unsafe_grid_handler(request: httpx.Request) -> httpx.Response:
+            grid_params_seen.append(dict(request.url.params.items()))
+            return httpx.Response(
                 200,
                 json={
                     "features": [
@@ -1144,12 +1132,18 @@ async def test_agcom_stage2_variants_and_stage3_base_number_retry(tmp_path: Path
                     ]
                 },
             )
-        )
+
+        mock.get(AGCOM_GRID20_QUERY_URL).mock(side_effect=_unsafe_grid_handler)
         civic_cache: TTLLRUCache = TTLLRUCache(maxsize=16, ttl_seconds=60.0)
         async with create_stateless_client() as client:
             agcom = AgcomClient(client, DiskCache(tmp_path), civic_cache=civic_cache)
             res = await agcom.check_address(GENOVA_REF, "Via 20 Settembre", CivicKey("10", "", "R"))
 
+    assert len(grid_params_seen) == 1
+    assert "where" not in grid_params_seen[0]
+    assert grid_params_seen[0]["geometryType"] == "esriGeometryPoint"
+    assert grid_params_seen[0]["inSR"] == "4326"
+    assert grid_params_seen[0]["spatialRel"] == "esriSpatialRelIntersects"
     assert res.status == "ok"
     assert res.ftth_status == "available"
     # Negative speed sentinel must be rejected -> None
@@ -1197,22 +1191,13 @@ def test_agcom_sigla_parsing_sardegna_guard_and_numeric_helpers() -> None:
     )
 
     # R2B-6: municipality segment matching (not substring `in`)
-    roma_ref = MunicipalityRef(
-        codice_istat="058091",
-        comune="Roma",
-        provincia="Roma",
-        sigla_provincia="RM",
-        regione="Lazio",
-        codice_regione="12",
-        codice_catastale="H501",
-    )
     assert not _candidate_matches_municipality(
         {"address": "Romano di Lombardia, VIA GARIBALDI, 1", "attributes": {}},
-        roma_ref,
+        ROMA_REF,
     )
     assert not _candidate_matches_municipality(
         {"address": "Milano, VIA ROMA, 1", "attributes": {}},
-        roma_ref,
+        ROMA_REF,
     )
 
     # R2B-13: number parsing edge cases
@@ -1233,24 +1218,8 @@ def test_agcom_stage4_html_br_suffix_and_trailing_cap_validation() -> None:
         _candidate_matches_street_and_civic,
     )
 
-    bolzano_ref = MunicipalityRef(
-        codice_istat="021008",
-        comune="Bolzano",
-        provincia="Bolzano/Bozen",
-        sigla_provincia="BZ",
-        regione="Trentino-Alto Adige/Südtirol",
-        codice_regione="04",
-        codice_catastale="A952",
-    )
-    firenze_ref = MunicipalityRef(
-        codice_istat="048017",
-        comune="Firenze",
-        provincia="Firenze",
-        sigla_provincia="FI",
-        regione="Toscana",
-        codice_regione="09",
-        codice_catastale="D612",
-    )
+    bolzano_ref = BOLZANO_REF.model_copy(update={"comune": "Bolzano"})
+    firenze_ref = FIRENZE_REF
 
     milano_cand = {
         "address": (
@@ -1304,3 +1273,310 @@ def test_agcom_stage4_html_br_suffix_and_trailing_cap_validation() -> None:
     assert not _candidate_matches_street_and_civic(
         fi_red_cand, "Via dei Calzaiuoli", "VIA CALZAIUOLI", CivicKey("10"), firenze_ref
     )
+
+
+async def test_r3b1_stage5_grid_id_empty_features_retries_once_with_point_query(
+    tmp_path: Path,
+) -> None:
+    """R3B-1 & R3C-1: empty grid_id attribute query retries ONCE with spatial point geometry."""
+    grid_calls: list[dict[str, str]] = []
+
+    def _grid_handler(request: httpx.Request) -> httpx.Response:
+        params = dict(request.url.params.items())
+        grid_calls.append(params)
+        if "where" in params:
+            return httpx.Response(200, json={"features": []})
+        return httpx.Response(
+            200,
+            json={
+                "features": [
+                    {
+                        "attributes": {
+                            "key_str_grid_20": "20MN_SPATIAL_HIT",
+                            "wired_data": "05/10/2026",
+                            "speed_down_exp": 1000,
+                            "speed_down_exp_text": "300 - 10 Giga",
+                            "infrastruttura_ftthb_all": "FiberCop",
+                            "ftth_best": "300 - 10 Giga [FTTH]",
+                            "fttc_best": "-",
+                            "n_infrastrutture_totali_fwa": "0",
+                        }
+                    }
+                ]
+            },
+        )
+
+    with respx.mock(assert_all_called=True) as mock:
+        mock.post(AGCOM_SUGGEST_URL).mock(
+            side_effect=[
+                httpx.Response(
+                    200, json={"suggestions": [{"text": "Milano (MI)", "magicKey": "M"}]}
+                ),
+                httpx.Response(
+                    200,
+                    json={"suggestions": [{"text": "Milano (MI), VIA TORINO", "magicKey": "S"}]},
+                ),
+                httpx.Response(
+                    200,
+                    json={"suggestions": [{"text": "Milano (MI), VIA TORINO, 2", "magicKey": "C"}]},
+                ),
+            ]
+        )
+        mock.post(AGCOM_FIND_CANDIDATES_URL).mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "candidates": [
+                        {
+                            "address": "Milano (MI), VIA TORINO, 2",
+                            "location": {"x": 9.1885, "y": 45.4637},
+                            "attributes": {
+                                "City": "Milano",
+                                "Subregion": "MI",
+                                "Identificativo cella 20 metri": "20MN_STALE_ID",
+                            },
+                        }
+                    ]
+                },
+            )
+        )
+        mock.get(AGCOM_GRID20_QUERY_URL).mock(side_effect=_grid_handler)
+        async with create_stateless_client() as client:
+            agcom = AgcomClient(client, DiskCache(tmp_path))
+            res = await agcom.check_address(MILANO_REF, "Via Torino", CivicKey("2"))
+
+    assert len(grid_calls) == 2
+    assert grid_calls[0]["where"] == "key_str_grid_20='20MN_STALE_ID'"
+    assert "where" not in grid_calls[1]
+    assert grid_calls[1]["geometryType"] == "esriGeometryPoint"
+    assert grid_calls[1]["inSR"] == "4326"
+    assert grid_calls[1]["spatialRel"] == "esriSpatialRelIntersects"
+    assert json.loads(grid_calls[1]["geometry"]) == {"x": 9.1885, "y": 45.4637}
+    assert res.status == "ok"
+    assert res.ftth_status == "available"
+    assert res.grid_20m_id == "20MN_SPATIAL_HIT"
+
+
+def test_r3b2_r3b3_r3b4_r3b5_agcom_address_parsing_and_stage3_fixes() -> None:
+    """R3B-2, R3B-3, R3B-4, R3B-5: empty City, province segments, Stage 3 CAP, 2-part CAP."""
+    from fibra_italia_mcp.sources.agcom import (
+        _candidate_matches_municipality,
+        _extract_street_and_civic_from_text,
+        _is_municipality_segment,
+        _select_stage3_civic,
+    )
+
+    # R3B-2: empty string "" or "-" City attr must NOT bypass municipality segment fallback
+    assert not _candidate_matches_municipality(
+        {"address": "Torino, VIA ROMA, 1", "attributes": {"City": ""}},
+        MILANO_REF,
+    )
+    assert not _candidate_matches_municipality(
+        {"address": "Torino, VIA ROMA, 1", "attributes": {"City": "-"}},
+        MILANO_REF,
+    )
+    assert _candidate_matches_municipality(
+        {"address": "Milano, VIA TORINO, 2", "attributes": {"City": ""}},
+        MILANO_REF,
+    )
+
+    # R3B-3: non-capital province & Sardegna historic province recognized as municipality segment
+    assert _is_municipality_segment("Bergamo", ZOGNO_REF)
+    assert _is_municipality_segment("Sassari", OLBIA_REF)
+    street_z, civic_z = _extract_street_and_civic_from_text(
+        "VIA ROMA, 10, Zogno, Bergamo, Lombardia", ZOGNO_REF
+    )
+    assert street_z == "VIA ROMA"
+    assert civic_z == CivicKey("10")
+
+    # R3B-4: Stage 3 must match "Milano, VIA TORINO, 2, 20123, MI" (no matched_via_prefix drop)
+    s3 = _select_stage3_civic(
+        [{"text": "Milano, VIA TORINO, 2, 20123, MI", "magicKey": "MK_2"}],
+        CivicKey("2"),
+        "Milano, VIA TORINO",
+        "VIA TORINO",
+        MILANO_REF,
+    )
+    assert s3 is not None
+    assert s3["magicKey"] == "MK_2"
+
+    # R3B-5: 2-part non-muni with trailing standalone CAP pops CAP when prefix has civic
+    street_m, civic_m = _extract_street_and_civic_from_text(
+        "VIA TORINO 2, 20123, Milano, MI", MILANO_REF
+    )
+    assert street_m == "VIA TORINO"
+    assert civic_m == CivicKey("2")
+
+
+async def test_r3b8_r3d7_agcom_no_pending_pin_none_tech_and_error_branches(
+    tmp_path: Path,
+) -> None:
+    """R3B-8 & R3D-7: no _pending_parsed pin; NONE tech, empty features, missing grid/coords."""
+    with respx.mock(assert_all_called=True) as mock:
+        mock.post(AGCOM_SUGGEST_URL).mock(
+            side_effect=[
+                # Case 1: NONE technology (no FTTH, no FTTC, 0 FWA) + 3857 coordinates
+                httpx.Response(
+                    200, json={"suggestions": [{"text": "Milano (MI)", "magicKey": "M"}]}
+                ),
+                httpx.Response(
+                    200, json={"suggestions": [{"text": "Milano (MI), VIA VUOTA", "magicKey": "S"}]}
+                ),
+                httpx.Response(
+                    200,
+                    json={"suggestions": [{"text": "Milano (MI), VIA VUOTA, 1", "magicKey": "C"}]},
+                ),
+                # Case 2: Both grid_id and spatial retry return empty features -> not_found
+                httpx.Response(
+                    200, json={"suggestions": [{"text": "Milano (MI)", "magicKey": "M"}]}
+                ),
+                httpx.Response(
+                    200, json={"suggestions": [{"text": "Milano (MI), VIA ZERO", "magicKey": "S"}]}
+                ),
+                httpx.Response(
+                    200,
+                    json={"suggestions": [{"text": "Milano (MI), VIA ZERO, 3", "magicKey": "C"}]},
+                ),
+                # Case 3: Candidate lacks both grid_id and valid coordinates -> not_found
+                httpx.Response(
+                    200, json={"suggestions": [{"text": "Milano (MI)", "magicKey": "M"}]}
+                ),
+                httpx.Response(
+                    200, json={"suggestions": [{"text": "Milano (MI), VIA NULLA", "magicKey": "S"}]}
+                ),
+                httpx.Response(
+                    200,
+                    json={"suggestions": [{"text": "Milano (MI), VIA NULLA, 4", "magicKey": "C"}]},
+                ),
+                # Case 4: Stage 1 miss -> not_found
+                httpx.Response(200, json={"suggestions": []}),
+            ]
+        )
+        mock.post(AGCOM_FIND_CANDIDATES_URL).mock(
+            side_effect=[
+                httpx.Response(
+                    200,
+                    json={
+                        "candidates": [
+                            {
+                                "address": "Milano (MI), VIA VUOTA, 1",
+                                "location": {"x": 1022859.0, "y": 5694726.0},
+                                "attributes": {"City": "Milano", "Subregion": "MI"},
+                            }
+                        ]
+                    },
+                ),
+                httpx.Response(
+                    200,
+                    json={
+                        "candidates": [
+                            {
+                                "address": "Milano (MI), VIA ZERO, 3",
+                                "location": {"x": 9.18, "y": 45.46},
+                                "attributes": {
+                                    "City": "Milano",
+                                    "Subregion": "MI",
+                                    "key_str_grid_20": "GRID_EMPTY",
+                                },
+                            }
+                        ]
+                    },
+                ),
+                httpx.Response(
+                    200,
+                    json={
+                        "candidates": [
+                            {
+                                "address": "Milano (MI), VIA NULLA, 4",
+                                "location": {"x": 0.0, "y": 0.0},
+                                "attributes": {"City": "Milano", "Subregion": "MI"},
+                            }
+                        ]
+                    },
+                ),
+            ]
+        )
+        seen_3857: list[str] = []
+
+        def _grid_handler(request: httpx.Request) -> httpx.Response:
+            params = dict(request.url.params.items())
+            if params.get("inSR") == "3857":
+                seen_3857.append("3857")
+                return httpx.Response(
+                    200,
+                    json={
+                        "features": [
+                            {
+                                "attributes": {
+                                    "key_str_grid_20": "20MN_NONE",
+                                    "ftth_best": "-",
+                                    "fttc_best": "-",
+                                    "n_infrastrutture_totali_fwa": "0",
+                                }
+                            }
+                        ]
+                    },
+                )
+            return httpx.Response(200, json={"features": []})
+
+        mock.get(AGCOM_GRID20_QUERY_URL).mock(side_effect=_grid_handler)
+
+        async with create_stateless_client() as client:
+            agcom = AgcomClient(client, DiskCache(tmp_path))
+            assert not hasattr(agcom, "_pending_parsed")
+
+            r_none = await agcom.check_address(MILANO_REF, "Via Vuota", CivicKey("1"))
+            assert r_none.status == "ok"
+            assert r_none.ftth_status == "unavailable"
+            assert r_none.best_technology == "NONE"
+            assert r_none.max_download_mbps is None
+            assert r_none.coordinates is None
+            assert seen_3857 == ["3857"]
+
+            r_empty = await agcom.check_address(MILANO_REF, "Via Zero", CivicKey("3"))
+            assert r_empty.status == "not_found"
+            assert r_empty.grid_20m_id == "GRID_EMPTY"
+
+            r_noloc = await agcom.check_address(MILANO_REF, "Via Nulla", CivicKey("4"))
+            assert r_noloc.status == "not_found"
+
+            r_s1 = await agcom.check_address(MILANO_REF, "Via Assente", CivicKey("5"))
+            assert r_s1.status == "not_found"
+
+
+async def test_r3d7_agcom_municipal_not_found_and_corrupt_header_error(tmp_path: Path) -> None:
+    """R3D-7: municipal CSV not_found for unknown comune and error for corrupt header CSV."""
+    search_payload = {
+        "total": 1,
+        "start": 1,
+        "num": 100,
+        "nextStart": -1,
+        "results": [{"id": "csv_ok", "type": "CSV", "title": "Reportistica 260930 Comuni"}],
+    }
+    with respx.mock(assert_all_called=True) as mock:
+        mock.get(AGCOM_ARCGIS_SEARCH_URL).mock(
+            return_value=httpx.Response(200, json=search_payload)
+        )
+        mock.get(AGCOM_ARCGIS_ITEM_DATA_URL.format(item_id="csv_ok")).mock(
+            return_value=httpx.Response(200, content=SAMPLE_AGCOM_CSV.encode("utf-8"))
+        )
+        async with create_stateless_client() as client:
+            agcom = AgcomClient(client, DiskCache(tmp_path / "ok"))
+            nf = await agcom.get_municipality_stats(ROMA_REF)
+            assert nf.status == "not_found"
+            assert nf.data_date == "2026-09-30"
+            assert not hasattr(agcom, "_pending_parsed")
+
+    with respx.mock(assert_all_called=True) as mock:
+        mock.get(AGCOM_ARCGIS_SEARCH_URL).mock(
+            return_value=httpx.Response(200, json=search_payload)
+        )
+        mock.get(AGCOM_ARCGIS_ITEM_DATA_URL.format(item_id="csv_ok")).mock(
+            return_value=httpx.Response(200, content=b"col1;col2\n1;2\n")
+        )
+        async with create_stateless_client() as client:
+            agcom = AgcomClient(client, DiskCache(tmp_path / "bad"))
+            err = await agcom.get_municipality_stats(MILANO_REF)
+            assert err.status == "error"
+            assert err.error is not None
+            assert "missing required columns" in err.error.lower()

@@ -6,6 +6,7 @@ Run explicitly with:
 
 from __future__ import annotations
 
+import re
 from collections.abc import AsyncIterator
 from pathlib import Path
 
@@ -16,6 +17,7 @@ from fibra_italia_mcp.cache import DiskCache
 from fibra_italia_mcp.server import FibraItaliaService
 
 pytestmark = pytest.mark.live
+_ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
 
 @pytest.fixture(scope="module")
@@ -174,6 +176,31 @@ class TestLiveCivicCoverage:
         assert resp.status == "ok", f"Unexpected response: {resp.model_dump()}"
         assert resp.sources["agcom_visura_20m"].status == "ok"
 
+    @pytest.mark.parametrize(
+        ("comune", "indirizzo"),
+        [
+            ("Milano", "Via Milano"),
+            ("Roma", "Via Roma"),
+        ],
+    )
+    async def test_r3d1_nonexistent_streets_do_not_false_match_unrelated_streets(
+        self,
+        live_service: FibraItaliaService,
+        comune: str,
+        indirizzo: str,
+    ) -> None:
+        """R3D-1: Via Milano (MI) & Via Roma (RM) must not false-match unrelated streets."""
+        resp = await live_service.check_address_fiber(
+            comune=comune,
+            indirizzo=indirizzo,
+            civico="1",
+        )
+        assert resp.status == "ok", f"Unexpected response: {resp.model_dump()}"
+        assert resp.verdict is not None
+        assert resp.verdict.ftth_available == "unknown"
+        assert resp.sources["aruba_live"].status == "not_found"
+        assert resp.sources["agcom_visura_20m"].status == "not_found"
+
 
 class TestLiveMunicipalCoverage:
     async def test_milano_municipal_coverage(
@@ -246,3 +273,76 @@ class TestLiveMunicipalCoverage:
         assert resp.bul is not None
         assert resp.bul.status == "ok"
         assert resp.bul.fiber_operability_date is not None or resp.bul.fiber_plan_end is not None
+
+    @pytest.mark.parametrize("comune", ["Reggio Emilia", "Reggio Calabria", "San Remo"])
+    async def test_r3d3_common_italian_city_aliases_resolve_cleanly(
+        self,
+        live_service: FibraItaliaService,
+        comune: str,
+    ) -> None:
+        """R3D-3: common city aliases resolve in ISTAT and return AGCOM coverage."""
+        resp = await live_service.get_municipality_coverage(comune=comune)
+        assert resp.status == "ok", f"{comune}: {resp.model_dump()}"
+        assert resp.municipality is not None
+        assert resp.agcom is not None
+        assert resp.agcom.status == "ok"
+        assert resp.agcom.ftth_coverage_desi_pct is not None
+
+    async def test_r3d4_catanzaro_multi_lot_5_and_11_fibercop(
+        self,
+        live_service: FibraItaliaService,
+    ) -> None:
+        """R3D-4: Calabria Catanzaro preserves multi-lot '5 & 11' and FiberCop operator."""
+        resp = await live_service.get_municipality_coverage(
+            comune="Catanzaro",
+            include_bul_details=False,
+        )
+        assert resp.status == "ok", f"Unexpected response: {resp.model_dump()}"
+        assert resp.connetti is not None
+        assert resp.connetti.status == "ok"
+        assert resp.connetti.lot_id == "5 & 11"
+        assert resp.connetti.assigned_operator == "FiberCop"
+
+    async def test_r3d5_san_teodoro_me_uses_sicilia_open_fiber_not_sardegna(
+        self,
+        live_service: FibraItaliaService,
+    ) -> None:
+        """R3D-5: San Teodoro (ME) trusts ISTAT Sicilia region (Open Fiber), not Sardegna."""
+        resp = await live_service.get_municipality_coverage(
+            comune="San Teodoro",
+            provincia="ME",
+            include_bul_details=False,
+        )
+        assert resp.status == "ok", f"Unexpected response: {resp.model_dump()}"
+        assert resp.municipality is not None
+        assert resp.municipality.sigla_provincia == "ME"
+        assert resp.connetti is not None
+        assert resp.connetti.status == "ok"
+        assert resp.connetti.assigned_operator == "Open Fiber"
+
+    async def test_r3d2_aosta_bul_dates_are_normalized_iso_yyyy_mm_dd(
+        self,
+        live_service: FibraItaliaService,
+    ) -> None:
+        """R3D-2: Aosta BUL dates are ISO YYYY-MM-DD with no raw .NET timestamps."""
+        resp = await live_service.get_municipality_coverage(comune="Aosta")
+        assert resp.status == "ok", f"Unexpected response: {resp.model_dump()}"
+        assert resp.bul is not None
+        assert resp.bul.status == "ok"
+        date_fields = [
+            resp.bul.fiber_plan_start,
+            resp.bul.fiber_plan_end,
+            resp.bul.fiber_actual_start,
+            resp.bul.fiber_actual_end,
+            resp.bul.fiber_operability_date,
+            resp.bul.wireless_plan_start,
+            resp.bul.wireless_plan_end,
+            resp.bul.wireless_actual_start,
+            resp.bul.wireless_actual_end,
+            resp.bul.wireless_operability_date,
+        ]
+        populated = [d for d in date_fields if d is not None]
+        assert populated, f"Expected at least one BUL date for Aosta: {resp.bul}"
+        for dt in populated:
+            assert "12:00:00 AM" not in dt
+            assert _ISO_DATE_RE.fullmatch(dt), f"Non-ISO BUL date: {dt!r}"

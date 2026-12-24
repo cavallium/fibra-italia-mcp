@@ -12,7 +12,6 @@ from weakref import WeakKeyDictionary
 import httpx
 
 from fibra_italia_mcp import __version__
-from fibra_italia_mcp.normalization import is_env_truthy
 
 MAX_HTTP_BYTES: int = 10 * 1024 * 1024  # 10 MB hard cap on all remote HTTP responses
 USER_AGENT: str = f"fibra-italia-mcp/{__version__} (+https://github.com/cavallium/fibra-italia-mcp)"
@@ -80,6 +79,9 @@ async def fetch_bytes_limited(
     **kwargs: Any,
 ) -> bytes:
     """Stream an HTTP response and enforce a strict maximum byte limit."""
+    if max_bytes < 0:
+        raise ValueError(f"max_bytes must be >= 0, got {max_bytes}")
+
     async with client.stream(method, url, **kwargs) as response:
         response.raise_for_status()
 
@@ -111,5 +113,4 @@ __all__ = [
     "create_stateless_client",
     "fetch_bytes_limited",
     "get_aruba_semaphore",
-    "is_env_truthy",
 ]
