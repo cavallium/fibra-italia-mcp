@@ -15,7 +15,7 @@ from typing import Any
 
 import httpx
 
-from fibra_italia_mcp.cache import DiskCache
+from fibra_italia_mcp.cache import CachedDatasetLoader, DiskCache, TTLLRUCache
 from fibra_italia_mcp.models import (
     CivicSourceResult,
     ConnettiMunicipalStats,
@@ -24,6 +24,7 @@ from fibra_italia_mcp.models import (
     Technology,
 )
 from fibra_italia_mcp.normalization import (
+    SARDEGNA_PROV_SIGLE,
     CivicKey,
     bilingual_name_variants,
     canonicalize_region_name,
@@ -54,6 +55,8 @@ CONNETTI_TTL_SECONDS: float = 24 * 3600.0
 CONNETTI_PIANO_1G: str = "piano-italia-1-giga"
 
 _COMUNE_ROWS_CACHE_MAXSIZE: int = 32
+_MISSING_COMUNI_CACHE_MAXSIZE: int = 256
+_MISSING_COMUNI_TTL_SECONDS: float = 900.0
 
 _LOTTO_DIGITS_RE = re.compile(r"\d+")
 _ISTAT_REG_CODE_SPLIT_RE = re.compile(r"[,;/]+")
@@ -61,6 +64,14 @@ _TRAILING_CAP_RE = re.compile(r"(?P<sep>[\s,;-]+)\d{5}\s*$")
 _CONNECTED_STATES: frozenset[str] = frozenset({"connesso", "attivo"})
 _PLANNED_STATES: frozenset[str] = frozenset({"in esecuzione", "in progettazione", "da bando"})
 _TAA_PA_KEYS: frozenset[str] = frozenset({"pa bolzano", "pa trento"})
+
+# Verified post-2021 cross-region administrative transfers (Legge 84/2021, Marche -> Emilia-Romagna)
+# where Connetti comuni.csv has a 0-civici stub under the new ISTAT code while PNRR 1G civici
+# remain under the historic procom2021 code.
+_HISTORIC_CROSS_REGION_TRANSFERS: dict[str, str] = {
+    "099030": "041033",  # Montecopiolo (RN, Emilia-Romagna <- PU, Marche)
+    "099031": "041060",  # Sassofeltrio (RN, Emilia-Romagna <- PU, Marche)
+}
 
 # Historic and 2026 Sardegna 3-digit ISTAT province prefixes
 _SARDEGNA_PROV_CODES: frozenset[str] = frozenset(
@@ -146,6 +157,21 @@ def _pa_key_for_municipality(
     return None
 
 
+def _connetti_istat_region_codes_compatible(
+    rec_istat_reg: str,
+    muni_istat_reg: str,
+    municipality: MunicipalityRef,
+) -> bool:
+    """Return True if Connetti and ISTAT region codes match (handling P.A. Trento code '21')."""
+    if not rec_istat_reg or not muni_istat_reg or rec_istat_reg == muni_istat_reg:
+        return True
+    return (
+        muni_istat_reg == "04"
+        and rec_istat_reg == "21"
+        and municipality.sigla_provincia.strip().upper() == "TN"
+    )
+
+
 def _connetti_region_compatible(
     rec_reg_canon: str,
     muni_reg_canon: str,
@@ -156,11 +182,11 @@ def _connetti_region_compatible(
     if not rec_reg_canon or not muni_reg_canon or rec_reg_canon == muni_reg_canon:
         return True
     effective_istat_reg = municipality.codice_regione or rec_istat_reg
-    if effective_istat_reg != "04":
+    if effective_istat_reg not in {"04", "21"}:
         return False
     pa_key = _pa_key_for_municipality(
         regione=municipality.regione,
-        istat_regione=effective_istat_reg,
+        istat_regione="04" if effective_istat_reg == "21" else effective_istat_reg,
         provincia=municipality.provincia,
         sigla_provincia=municipality.sigla_provincia,
     )
@@ -171,6 +197,67 @@ def _connetti_region_compatible(
     if rec_reg_canon == "trentino alto adige" and muni_reg_canon in _TAA_PA_KEYS:
         return muni_reg_canon == pa_key
     return False
+
+
+def _has_region_mismatch(record: dict[str, Any], municipality: MunicipalityRef) -> bool:
+    rec_istat_reg = str(record["istat_regione"])
+    muni_istat_reg = municipality.codice_regione
+    if not _connetti_istat_region_codes_compatible(rec_istat_reg, muni_istat_reg, municipality):
+        return True
+    if record["regione"] and municipality.regione:
+        rec_reg_canon = canonicalize_region_name(str(record["regione"]))
+        muni_reg_canon = canonicalize_region_name(municipality.regione)
+        if not _connetti_region_compatible(
+            rec_reg_canon,
+            muni_reg_canon,
+            municipality,
+            rec_istat_reg,
+        ):
+            return True
+    return False
+
+
+def _record_active_civici(record: dict[str, Any]) -> int:
+    return (
+        int(record["connesso"])
+        + int(record["attivo"])
+        + int(record["in_esecuzione"])
+        + int(record["in_progettazione"])
+        + int(record["da_bando"])
+    )
+
+
+def _index_lotti_row(
+    *,
+    lot_id: str | None,
+    operator: str | None,
+    istat_reg_raw: str,
+    regione_raw: str,
+    by_lotto: dict[str, str],
+    by_istat_reg: dict[str, list[tuple[str | None, str | None, str]]],
+    by_reg_name: dict[str, list[tuple[str | None, str | None]]],
+) -> None:
+    if lot_id and operator:
+        by_lotto[lot_id] = operator
+        for part_num in _LOTTO_DIGITS_RE.findall(lot_id):
+            by_lotto.setdefault(part_num, operator)
+
+    for part in _ISTAT_REG_CODE_SPLIT_RE.split(istat_reg_raw) if istat_reg_raw else ():
+        code = part.strip()
+        if not code:
+            continue
+        reg_code = code.zfill(2) if is_ascii_digits(code) and len(code) <= 2 else code
+        entry = (lot_id, operator, regione_raw)
+        entries = by_istat_reg.setdefault(reg_code, [])
+        if entry not in entries:
+            entries.append(entry)
+
+    if regione_raw:
+        pair = (lot_id, operator)
+        for rkey in split_multi_region_text(regione_raw):
+            reg_entries = by_reg_name.setdefault(rkey, [])
+            if pair not in reg_entries:
+                reg_entries.append(pair)
 
 
 def _parse_lotti_csv(
@@ -200,33 +287,15 @@ def _parse_lotti_csv(
     by_reg_name: dict[str, list[tuple[str | None, str | None]]] = {}
 
     for raw_row in reader:
-        lot_id = _normalize_lot_id((raw_row.get(lotto_col) or "").strip())
-        operator = canonicalize_wholesaler((raw_row.get(op_col) or "").strip())
-        istat_reg_raw = (raw_row.get(istat_reg_col) or "").strip() if istat_reg_col else ""
-        regione_raw = (raw_row.get(reg_col) or "").strip() if reg_col else ""
-
-        if lot_id and operator:
-            by_lotto[lot_id] = operator
-            for part_num in _LOTTO_DIGITS_RE.findall(lot_id):
-                by_lotto.setdefault(part_num, operator)
-
-        if istat_reg_raw:
-            for part in _ISTAT_REG_CODE_SPLIT_RE.split(istat_reg_raw):
-                code = part.strip()
-                if not code:
-                    continue
-                reg_code = code.zfill(2) if is_ascii_digits(code) and len(code) <= 2 else code
-                entry = (lot_id, operator, regione_raw)
-                entries = by_istat_reg.setdefault(reg_code, [])
-                if entry not in entries:
-                    entries.append(entry)
-
-        if regione_raw:
-            pair = (lot_id, operator)
-            for rkey in split_multi_region_text(regione_raw):
-                reg_entries = by_reg_name.setdefault(rkey, [])
-                if pair not in reg_entries:
-                    reg_entries.append(pair)
+        _index_lotti_row(
+            lot_id=_normalize_lot_id((raw_row.get(lotto_col) or "").strip()),
+            operator=canonicalize_wholesaler((raw_row.get(op_col) or "").strip()),
+            istat_reg_raw=(raw_row.get(istat_reg_col) or "").strip() if istat_reg_col else "",
+            regione_raw=(raw_row.get(reg_col) or "").strip() if reg_col else "",
+            by_lotto=by_lotto,
+            by_istat_reg=by_istat_reg,
+            by_reg_name=by_reg_name,
+        )
 
     if not by_lotto and not by_istat_reg and not by_reg_name:
         raise ValueError("Connetti lotti-1g.csv contains no valid lot rows")
@@ -264,10 +333,19 @@ def _comuni_record_rank(
     return (sardegna_prov_ok, istat_reg_ok, total_civici, connessi)
 
 
-def _parse_comuni_csv(
-    data: bytes,
-) -> tuple[dict[str, dict[str, Any]], dict[tuple[str, str], list[dict[str, Any]]]]:
-    """Parse comuni.csv into indexes by zfill(6) procom2021 and (norm_comune, canon_region)."""
+_ComuniParsed = tuple[
+    dict[str, dict[str, Any]],
+    dict[tuple[str, str], list[dict[str, Any]]],
+]
+_LottiParsed = tuple[
+    dict[str, str],
+    dict[str, list[tuple[str | None, str | None, str]]],
+    dict[str, list[tuple[str | None, str | None]]],
+]
+
+
+def _parse_comuni_csv(data: bytes) -> _ComuniParsed:
+    """Parse comuni.csv into indexes by zfill(6) procom2021 and (comune, region)."""
     text = decode_csv_bytes(data)
     reader = csv.DictReader(io.StringIO(text), delimiter=_detect_delimiter(text))
     if not reader.fieldnames:
@@ -324,9 +402,17 @@ def _parse_comuni_csv(
             "attivo": _parse_int(raw_row.get(attivo_col)) if attivo_col else 0,
             "annullato": _parse_int(raw_row.get(annullato_col)) if annullato_col else 0,
         }
-        by_procom[procom_padded] = record
-        if comune and regione:
-            key = (normalize_text(comune), canonicalize_region_name(regione))
+        existing = by_procom.get(procom_padded)
+        if existing is None or _comuni_record_rank(
+            record, canon_regione=canonicalize_region_name(regione)
+        ) > _comuni_record_rank(
+            existing, canon_regione=canonicalize_region_name(str(existing["regione"]))
+        ):
+            by_procom[procom_padded] = record
+
+        norm_comune = normalize_text(comune)
+        if norm_comune and regione:
+            key = (norm_comune, canonicalize_region_name(regione))
             by_name_region.setdefault(key, []).append(record)
 
     if not by_procom:
@@ -451,6 +537,60 @@ def _can_strip_trailing_cap(
     return parse_address_and_civico(candidate).civic_key is not None
 
 
+def _build_locality_matchers(
+    comune: str,
+    provincia_sigla: str,
+    row_comune: str,
+    row_provincia: str,
+) -> tuple[set[str], list[list[str]]]:
+    sigle = {
+        s.strip().upper()
+        for s in (provincia_sigla, row_provincia)
+        if s and len(s.strip()) == 2 and s.strip().isalpha()
+    }
+    if sigle & SARDEGNA_PROV_SIGLE:
+        sigle |= SARDEGNA_PROV_SIGLE
+
+    comune_variants: set[str] = set()
+    for raw_c in (comune, row_comune):
+        if raw_c and raw_c.strip():
+            comune_variants |= bilingual_name_variants(raw_c)
+    comune_token_seqs = sorted(
+        (v.split() for v in comune_variants if v),
+        key=lambda seq: (len(seq), sum(len(t) for t in seq)),
+        reverse=True,
+    )
+    return sigle, comune_token_seqs
+
+
+def _try_strip_trailing_cap(
+    cleaned: str,
+    sigle: set[str],
+    comune_token_seqs: list[list[str]],
+    *,
+    mode: str,
+) -> tuple[str, bool]:
+    """Conservatively strip a trailing 5-digit CAP without deleting 5-digit civic numbers."""
+    cap_m = _TRAILING_CAP_RE.search(cleaned)
+    if not cap_m:
+        return cleaned, False
+    candidate = cleaned[: cap_m.start()].strip(" ,;-")
+    if not candidate:
+        return cleaned, False
+
+    if mode == "initial":
+        allowed = _can_strip_trailing_cap(candidate, cap_m.group("sep"), sigle, comune_token_seqs)
+    elif mode == "after_sigla":
+        allowed = (
+            _strip_trailing_comune_tokens(candidate, comune_token_seqs) is not None
+            or parse_address_and_civico(candidate).civic_key is not None
+        )
+    else:
+        allowed = parse_address_and_civico(candidate).civic_key is not None
+
+    return (candidate, True) if allowed else (cleaned, False)
+
+
 def _strip_trailing_locality(
     full_addr: str,
     *,
@@ -464,32 +604,14 @@ def _strip_trailing_locality(
     if not cleaned:
         return ""
 
-    sigle = {
-        s.strip().upper()
-        for s in (provincia_sigla, row_provincia)
-        if s and len(s.strip()) == 2 and s.strip().isalpha()
-    }
-    comune_variants: set[str] = set()
-    for raw_c in (comune, row_comune):
-        if raw_c and raw_c.strip():
-            comune_variants |= bilingual_name_variants(raw_c)
-    comune_token_seqs = sorted(
-        (v.split() for v in comune_variants if v),
-        key=lambda seq: (len(seq), sum(len(t) for t in seq)),
-        reverse=True,
+    sigle, comune_token_seqs = _build_locality_matchers(
+        comune, provincia_sigla, row_comune, row_provincia
     )
 
-    stripped_locality = False
-
     # 1. Optional trailing CAP (only when preceded by comma/locality or existing civic number)
-    cap_m = _TRAILING_CAP_RE.search(cleaned)
-    if cap_m:
-        candidate = cleaned[: cap_m.start()].strip(" ,;-")
-        if candidate and _can_strip_trailing_cap(
-            candidate, cap_m.group("sep"), sigle, comune_token_seqs
-        ):
-            cleaned = candidate
-            stripped_locality = True
+    cleaned, stripped_locality = _try_strip_trailing_cap(
+        cleaned, sigle, comune_token_seqs, mode="initial"
+    )
 
     # 2. Optional trailing provincia sigla (e.g. "BG" or "(BG)")
     after_sigla = _strip_trailing_sigla(cleaned, sigle)
@@ -499,11 +621,7 @@ def _strip_trailing_locality(
 
     # 3. Optional trailing CAP between comune and sigla (e.g. "... ZOGNO 24019 BG")
     if stripped_locality:
-        cap_m = _TRAILING_CAP_RE.search(cleaned)
-        if cap_m:
-            candidate = cleaned[: cap_m.start()].strip(" ,;-")
-            if candidate:
-                cleaned = candidate
+        cleaned, _ = _try_strip_trailing_cap(cleaned, sigle, comune_token_seqs, mode="after_sigla")
 
     # 4. Trailing comune name (accent- & punctuation-normalized token comparison, strip once)
     after_comune = _strip_trailing_comune_tokens(cleaned, comune_token_seqs)
@@ -511,13 +629,9 @@ def _strip_trailing_locality(
         cleaned = after_comune
         stripped_locality = True
 
-    # 5. Optional trailing CAP immediately before comune (e.g. "VIA FULL 12/A 24019 ZOGNO BG")
+    # 5. Optional trailing CAP immediately before comune (only if candidate still has a civic)
     if stripped_locality:
-        cap_m = _TRAILING_CAP_RE.search(cleaned)
-        if cap_m:
-            candidate = cleaned[: cap_m.start()].strip(" ,;-")
-            if candidate:
-                cleaned = candidate
+        cleaned, _ = _try_strip_trailing_cap(cleaned, sigle, comune_token_seqs, mode="after_comune")
 
     return cleaned
 
@@ -544,17 +658,25 @@ class ConnettiClient:
     def __init__(self, client: httpx.AsyncClient, cache: DiskCache) -> None:
         self._client = client
         self._cache = cache
-        self._comuni_digest: bytes | None = None
-        self._comuni_mtime_size: tuple[float, int] | None = None
-        self._comuni_expires_at: float = 0.0
-
-        self._lotti_digest: bytes | None = None
-        self._lotti_mtime_size: tuple[float, int] | None = None
-        self._lotti_expires_at: float = 0.0
-
+        self._comuni_loader: CachedDatasetLoader[_ComuniParsed] = CachedDatasetLoader(
+            cache=cache,
+            key=CONNETTI_COMUNI_CACHE_KEY,
+            ttl_seconds=CONNETTI_TTL_SECONDS,
+            parser=lambda data: _parse_comuni_csv(data),
+        )
+        self._lotti_loader: CachedDatasetLoader[_LottiParsed] = CachedDatasetLoader(
+            cache=cache,
+            key=CONNETTI_LOTTI_CACHE_KEY,
+            ttl_seconds=CONNETTI_TTL_SECONDS,
+            parser=lambda data: _parse_lotti_csv(data),
+        )
         self._comune_rows_cache: OrderedDict[
             str, tuple[float, tuple[float, int] | None, bytes, list[dict[str, str]]]
         ] = OrderedDict()
+        self._missing_comuni_cache: TTLLRUCache[str, bool] = TTLLRUCache(
+            maxsize=_MISSING_COMUNI_CACHE_MAXSIZE,
+            ttl_seconds=_MISSING_COMUNI_TTL_SECONDS,
+        )
 
         self._by_procom: dict[str, dict[str, Any]] = {}
         self._by_name_region: dict[tuple[str, str], list[dict[str, Any]]] = {}
@@ -570,146 +692,28 @@ class ConnettiClient:
             max_bytes=MAX_HTTP_BYTES,
         )
 
-    async def _fetch_comuni_csv(
-        self,
-    ) -> tuple[
-        bytes, tuple[dict[str, dict[str, Any]], dict[tuple[str, str], list[dict[str, Any]]]]
-    ]:
-        raw = await self._fetch_url(CONNETTI_COMUNI_URL)
-        parsed = await asyncio.to_thread(_parse_comuni_csv, raw)
-        return raw, parsed
-
-    async def _fetch_lotti_csv(
-        self,
-    ) -> tuple[
-        bytes,
-        tuple[
-            dict[str, str],
-            dict[str, list[tuple[str | None, str | None, str]]],
-            dict[str, list[tuple[str | None, str | None]]],
-        ],
-    ]:
-        raw = await self._fetch_url(CONNETTI_LOTTI_URL)
-        parsed = await asyncio.to_thread(_parse_lotti_csv, raw)
-        return raw, parsed
-
     async def _fetch_comune_civici_csv(self, url: str) -> tuple[bytes, list[dict[str, str]]]:
         raw = await self._fetch_url(url)
         rows = await asyncio.to_thread(_parse_comune_civici_csv, raw)
         return raw, rows
 
     async def _ensure_comuni_loaded(self) -> list[str]:
-        if self._by_procom and time.monotonic() < self._comuni_expires_at:
-            current_stat = await asyncio.to_thread(
-                self._cache.get_mtime_and_size, CONNETTI_COMUNI_CACHE_KEY
-            )
-            if current_stat == self._comuni_mtime_size:
-                return []
-
-        fetched: list[
-            tuple[
-                bytes,
-                tuple[dict[str, dict[str, Any]], dict[tuple[str, str], list[dict[str, Any]]]],
-            ]
-        ] = []
-
-        async def _fetch_and_capture() -> bytes:
-            raw_data, parsed = await self._fetch_comuni_csv()
-            fetched.append((raw_data, parsed))
-            return raw_data
-
-        raw, is_stale, stale_age = await self._cache.get_or_fetch(
-            CONNETTI_COMUNI_CACHE_KEY,
-            CONNETTI_TTL_SECONDS,
-            _fetch_and_capture,
+        (by_procom, by_name_region), is_stale, stale_age = await self._comuni_loader.load(
+            lambda: self._fetch_url(CONNETTI_COMUNI_URL)
         )
-        digest = hashlib.sha256(raw).digest()
-        if self._comuni_digest != digest:
-            if fetched and fetched[0][0] is raw:
-                self._by_procom, self._by_name_region = fetched[0][1]
-            else:
-                self._by_procom, self._by_name_region = await asyncio.to_thread(
-                    _parse_comuni_csv, raw
-                )
-            self._comuni_digest = digest
-
-        if not is_stale:
-            stat = await asyncio.to_thread(
-                self._cache.get_mtime_and_size, CONNETTI_COMUNI_CACHE_KEY
-            )
-            self._comuni_mtime_size = stat
-            if stat is not None:
-                remaining = max(0.0, CONNETTI_TTL_SECONDS - max(0.0, time.time() - stat[0]))
-                self._comuni_expires_at = time.monotonic() + remaining
-            else:
-                self._comuni_expires_at = time.monotonic() + CONNETTI_TTL_SECONDS
-        else:
-            self._comuni_expires_at = 0.0
-            self._comuni_mtime_size = None
-
+        self._by_procom = by_procom
+        self._by_name_region = by_name_region
         if is_stale:
             return [f"Connetti comuni.csv served from stale cache (age: {int(stale_age)}s)."]
         return []
 
     async def _ensure_lotti_loaded(self) -> list[str]:
-        if (
-            self._lotti_by_id or self._lotti_by_istat_reg or self._lotti_by_reg_name
-        ) and time.monotonic() < self._lotti_expires_at:
-            current_stat = await asyncio.to_thread(
-                self._cache.get_mtime_and_size, CONNETTI_LOTTI_CACHE_KEY
-            )
-            if current_stat == self._lotti_mtime_size:
-                return []
-
-        fetched: list[
-            tuple[
-                bytes,
-                tuple[
-                    dict[str, str],
-                    dict[str, list[tuple[str | None, str | None, str]]],
-                    dict[str, list[tuple[str | None, str | None]]],
-                ],
-            ]
-        ] = []
-
-        async def _fetch_and_capture() -> bytes:
-            raw_data, parsed = await self._fetch_lotti_csv()
-            fetched.append((raw_data, parsed))
-            return raw_data
-
-        raw, is_stale, stale_age = await self._cache.get_or_fetch(
-            CONNETTI_LOTTI_CACHE_KEY,
-            CONNETTI_TTL_SECONDS,
-            _fetch_and_capture,
+        (by_id, by_istat_reg, by_reg_name), is_stale, stale_age = await self._lotti_loader.load(
+            lambda: self._fetch_url(CONNETTI_LOTTI_URL)
         )
-        digest = hashlib.sha256(raw).digest()
-        if self._lotti_digest != digest:
-            if fetched and fetched[0][0] is raw:
-                (
-                    self._lotti_by_id,
-                    self._lotti_by_istat_reg,
-                    self._lotti_by_reg_name,
-                ) = fetched[0][1]
-            else:
-                (
-                    self._lotti_by_id,
-                    self._lotti_by_istat_reg,
-                    self._lotti_by_reg_name,
-                ) = await asyncio.to_thread(_parse_lotti_csv, raw)
-            self._lotti_digest = digest
-
-        if not is_stale:
-            stat = await asyncio.to_thread(self._cache.get_mtime_and_size, CONNETTI_LOTTI_CACHE_KEY)
-            self._lotti_mtime_size = stat
-            if stat is not None:
-                remaining = max(0.0, CONNETTI_TTL_SECONDS - max(0.0, time.time() - stat[0]))
-                self._lotti_expires_at = time.monotonic() + remaining
-            else:
-                self._lotti_expires_at = time.monotonic() + CONNETTI_TTL_SECONDS
-        else:
-            self._lotti_expires_at = 0.0
-            self._lotti_mtime_size = None
-
+        self._lotti_by_id = by_id
+        self._lotti_by_istat_reg = by_istat_reg
+        self._lotti_by_reg_name = by_reg_name
         if is_stale:
             return [f"Connetti lotti-1g.csv served from stale cache (age: {int(stale_age)}s)."]
         return []
@@ -793,16 +797,34 @@ class ConnettiClient:
         self,
         municipality: MunicipalityRef,
         caveats: list[str],
-    ) -> dict[str, Any] | None:
+    ) -> tuple[dict[str, Any] | None, bool]:
         record = self._by_procom.get(municipality.codice_istat)
         if record is not None:
-            return record
+            if (
+                _record_active_civici(record) == 0
+                and int(record["annullato"]) == 0
+                and not _has_region_mismatch(record, municipality)
+            ):
+                historic_procom = _HISTORIC_CROSS_REGION_TRANSFERS.get(municipality.codice_istat)
+                if historic_procom is not None:
+                    historic = self._by_procom.get(historic_procom)
+                    if historic is not None and (
+                        _record_active_civici(historic) > 0 or int(historic["annullato"]) > 0
+                    ):
+                        caveats.append(
+                            f"Mapped 0-civici stub {municipality.codice_istat} to historic active "
+                            f"Connetti procom2021 {historic['procom_padded']} "
+                            f"({historic['regione'] or historic['istat_regione']}) following "
+                            "historic administrative code transfer."
+                        )
+                        return historic, True
+            return record, False
 
         # Fallback by normalized (comune, canonical_region) for 2026 Sardegna reform codes
         canon_reg = canonicalize_region_name(municipality.regione)
         candidates = self._by_name_region.get((normalize_text(municipality.comune), canon_reg))
         if not candidates:
-            return None
+            return None, False
 
         best = max(
             candidates,
@@ -816,13 +838,13 @@ class ConnettiClient:
             f"Mapped 2026 ISTAT code {municipality.codice_istat} to historic Connetti "
             f"procom2021 {best['procom_padded']} via municipality name and region."
         )
-        return best
+        return best, False
 
-    async def get_municipality_stats(
+    async def _resolve_municipality_stats(
         self,
         municipality: MunicipalityRef,
-    ) -> tuple[ConnettiMunicipalStats, str | None]:
-        """Return municipal PNRR 1G stats and resolved unpadded procom2021 (or None)."""
+    ) -> tuple[ConnettiMunicipalStats, str | None, bool]:
+        """Return (stats, resolved unpadded procom2021, region_mismatch)."""
         caveats: list[str] = []
         try:
             caveats.extend(await self._ensure_comuni_loaded())
@@ -834,6 +856,7 @@ class ConnettiClient:
                     error=f"{type(exc).__name__}: {exc}",
                 ),
                 None,
+                False,
             )
 
         try:
@@ -845,28 +868,19 @@ class ConnettiClient:
                 "assigned PNRR operator may be omitted."
             )
 
-        record = self._lookup_comuni_record(municipality, caveats)
+        record, is_historic_transfer = self._lookup_comuni_record(municipality, caveats)
         if record is None:
             caveats.append(
                 f"Municipality '{municipality.comune}' ({municipality.codice_istat}) not found "
                 "in Connetti 2021 dataset (may be a post-2021 merged municipality or outside PNRR)."
             )
-            return ConnettiMunicipalStats(status="not_found", caveats=caveats), None
+            return ConnettiMunicipalStats(status="not_found", caveats=caveats), None, False
 
-        # Trust ISTAT municipality region first; flag upstream Connetti region mismatch
         rec_istat_reg = str(record["istat_regione"])
         muni_istat_reg = municipality.codice_regione
-        region_mismatch = bool(rec_istat_reg and muni_istat_reg and rec_istat_reg != muni_istat_reg)
-        if not region_mismatch and record["regione"] and municipality.regione:
-            rec_reg_canon = canonicalize_region_name(str(record["regione"]))
-            muni_reg_canon = canonicalize_region_name(municipality.regione)
-            if not _connetti_region_compatible(
-                rec_reg_canon,
-                muni_reg_canon,
-                municipality,
-                rec_istat_reg,
-            ):
-                region_mismatch = True
+        region_mismatch = (
+            False if is_historic_transfer else _has_region_mismatch(record, municipality)
+        )
 
         if region_mismatch:
             caveats.append(
@@ -877,13 +891,22 @@ class ConnettiClient:
                 "resolved lot/operator using ISTAT region."
             )
 
-        lot_id, operator = self._resolve_lot_and_operator(
-            lot_id=None if region_mismatch else record["lotto"],
-            istat_regione=muni_istat_reg or rec_istat_reg,
-            regione=municipality.regione or str(record["regione"]),
-            provincia=municipality.provincia,
-            sigla_provincia=municipality.sigla_provincia,
-        )
+        if is_historic_transfer:
+            lot_id, operator = self._resolve_lot_and_operator(
+                lot_id=record["lotto"],
+                istat_regione=rec_istat_reg or muni_istat_reg,
+                regione=str(record["regione"]) or municipality.regione,
+                provincia=municipality.provincia,
+                sigla_provincia=municipality.sigla_provincia,
+            )
+        else:
+            lot_id, operator = self._resolve_lot_and_operator(
+                lot_id=None if region_mismatch else record["lotto"],
+                istat_regione=muni_istat_reg or rec_istat_reg,
+                regione=municipality.regione or str(record["regione"]),
+                provincia=municipality.provincia,
+                sigla_provincia=municipality.sigla_provincia,
+            )
 
         connessi = record["connesso"] + record["attivo"]
         in_esecuzione = record["in_esecuzione"]
@@ -911,7 +934,15 @@ class ConnettiClient:
                 "da_bando": record["da_bando"],
             },
         )
-        return stats, str(record["procom_unpadded"])
+        return stats, str(record["procom_unpadded"]), region_mismatch
+
+    async def get_municipality_stats(
+        self,
+        municipality: MunicipalityRef,
+    ) -> tuple[ConnettiMunicipalStats, str | None]:
+        """Return municipal PNRR 1G stats and resolved unpadded procom2021 (or None)."""
+        stats, procom_unpadded, _ = await self._resolve_municipality_stats(municipality)
+        return stats, procom_unpadded
 
     async def _load_comune_civici_rows(
         self,
@@ -949,6 +980,7 @@ class ConnettiClient:
         else:
             rows = await asyncio.to_thread(_parse_comune_civici_csv, raw_csv)
 
+        stat: tuple[float, int] | None
         if not is_stale:
             stat = await asyncio.to_thread(self._cache.get_mtime_and_size, cache_key)
             if stat is not None:
@@ -956,10 +988,14 @@ class ConnettiClient:
                 expires_at = time.monotonic() + remaining
             else:
                 expires_at = time.monotonic() + CONNETTI_TTL_SECONDS
-            self._comune_rows_cache[cache_key] = (expires_at, stat, digest, rows)
-            self._comune_rows_cache.move_to_end(cache_key)
-            while len(self._comune_rows_cache) > _COMUNE_ROWS_CACHE_MAXSIZE:
-                self._comune_rows_cache.popitem(last=False)
+        else:
+            stat = None
+            expires_at = 0.0
+
+        self._comune_rows_cache[cache_key] = (expires_at, stat, digest, rows)
+        self._comune_rows_cache.move_to_end(cache_key)
+        while len(self._comune_rows_cache) > _COMUNE_ROWS_CACHE_MAXSIZE:
+            self._comune_rows_cache.popitem(last=False)
 
         return rows, is_stale, stale_age
 
@@ -1011,8 +1047,14 @@ class ConnettiClient:
         stats: ConnettiMunicipalStats,
         municipality: MunicipalityRef,
         caveats: list[str],
+        *,
+        region_mismatch: bool = False,
     ) -> CivicSourceResult:
-        row_lot = _normalize_lot_id(best_match.get("lotto")) or stats.lot_id
+        row_lot = (
+            stats.lot_id
+            if region_mismatch
+            else (_normalize_lot_id(best_match.get("lotto")) or stats.lot_id)
+        )
         _, operator = self._resolve_lot_and_operator(
             lot_id=row_lot,
             istat_regione=municipality.codice_regione,
@@ -1029,10 +1071,7 @@ class ConnettiClient:
         stato_op_low = stato_op.lower()
         walkin = best_match.get("statoesitowalkin", "")
         walkin_low = walkin.lower()
-        data_att = normalize_iso_date(
-            best_match.get("dataattivazione") or None,
-            prefer_day_first=False,
-        )
+        data_att = normalize_iso_date(best_match.get("dataattivazione") or None)
         codice_univoco = best_match.get("codiceunivoco") or None
         egon_id = (
             codice_univoco
@@ -1102,7 +1141,9 @@ class ConnettiClient:
         civic_key: CivicKey,
     ) -> CivicSourceResult:
         """Look up exact PNRR Italia a 1 Giga status for a street + CivicKey."""
-        stats, procom_unpadded = await self.get_municipality_stats(municipality)
+        stats, procom_unpadded, region_mismatch = await self._resolve_municipality_stats(
+            municipality
+        )
         if stats.status == "error":
             return CivicSourceResult(
                 source="connetti_pnrr_1g",
@@ -1123,10 +1164,19 @@ class ConnettiClient:
             )
 
         caveats = list(stats.caveats)
+        if self._missing_comuni_cache.get(procom_unpadded):
+            return CivicSourceResult(
+                source="connetti_pnrr_1g",
+                source_kind="pnrr_plan",
+                status="not_found",
+                caveats=caveats,
+            )
+
         try:
             rows, is_stale, stale_age = await self._load_comune_civici_rows(procom_unpadded)
         except httpx.HTTPStatusError as exc:
             if exc.response.status_code in {403, 404}:
+                self._missing_comuni_cache.set(procom_unpadded, True)
                 return CivicSourceResult(
                     source="connetti_pnrr_1g",
                     source_kind="pnrr_plan",
@@ -1163,7 +1213,13 @@ class ConnettiClient:
                 caveats=caveats,
             )
 
-        return self._build_civic_result(best_match, stats, municipality, caveats)
+        return self._build_civic_result(
+            best_match,
+            stats,
+            municipality,
+            caveats,
+            region_mismatch=region_mismatch,
+        )
 
 
 __all__ = [

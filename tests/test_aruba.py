@@ -1920,3 +1920,171 @@ class TestArubaRound3Regressions:
         assert _to_positive_float({"Value": "500000", "Unit": "kbps"}) == 500.0
         assert _to_positive_float({"Value": "2500", "Unit": "kbit/s"}) == 2.5
         assert _to_positive_float({"Value": "0", "Unit": "kbps"}) is None
+
+
+class TestArubaRound4Regressions:
+    @respx.mock
+    async def test_r4b11_best_plan_ranks_estimated_speeds_when_max_standard_missing(self) -> None:
+        """R4B-11: plans with EstimatedDownload/Upload outrank speedless plans when max is None."""
+        _mock_5step_aruba(
+            respx,
+            cities=[{"CityCode": "16246", "CityName": "ZOGNO", "CityNameDisplay": "ZOGNO (BG)"}],
+            addresses=[
+                {"AddressCode": "ADDR_ROMA", "AddressName": "VIA ROMA", "Descriptor": "SD_ROMA"}
+            ],
+            house_numbers=[
+                {
+                    "HouseNumberCode": "EGON_1",
+                    "HouseNumberName": "1",
+                    "IsExactMatch": True,
+                    "IsRealAddress": True,
+                    "Descriptor": "ND_1",
+                }
+            ],
+            availability={
+                "IsAvailable": True,
+                "TechnologyCode": "FTTC",
+                "AddressData": "ENC_FTTC_MULTI",
+                "IsOnPianetaFibra": False,
+            },
+            catalog={
+                "PlanConfigurations": [
+                    {
+                        "FiberService": {
+                            "ProviderCode": "FW",
+                            "TechnologyCode": "FTTC",
+                            "TechnologyVariantCode": "FW_VULA_NO_EST",
+                            "SpeedSpecification": {
+                                "MaxStandardDownload": None,
+                                "MaxStandardUpload": None,
+                                "EstimatedDownload": None,
+                                "EstimatedUpload": None,
+                            },
+                        },
+                        "AvailableAddons": [],
+                    },
+                    {
+                        "FiberService": {
+                            "ProviderCode": "FW",
+                            "TechnologyCode": "FTTC",
+                            "TechnologyVariantCode": "FW_VULA_WITH_EST_LOW_UP",
+                            "SpeedSpecification": {
+                                "MaxStandardDownload": None,
+                                "MaxStandardUpload": None,
+                                "EstimatedDownload": 134.11,
+                                "EstimatedUpload": 10.0,
+                            },
+                        },
+                        "AvailableAddons": [],
+                    },
+                    {
+                        "FiberService": {
+                            "ProviderCode": "FW",
+                            "TechnologyCode": "FTTC",
+                            "TechnologyVariantCode": "FW_VULA_WITH_EST_HIGH_UP",
+                            "SpeedSpecification": {
+                                "MaxStandardDownload": None,
+                                "MaxStandardUpload": None,
+                                "EstimatedDownload": 134.11,
+                                "EstimatedUpload": 20.0,
+                            },
+                        },
+                        "AvailableAddons": [],
+                    },
+                ]
+            },
+        )
+
+        client = ArubaClient()
+        result = await client.check_address(ZOGNO, "Via Roma", "1")
+        assert result.status == "ok"
+        assert result.ftth_status == "unavailable"
+        assert result.best_technology == "FTTC"
+        assert result.estimated_download_mbps == pytest.approx(134.11)
+        assert result.estimated_upload_mbps == pytest.approx(20.0)
+        assert result.details["technology_variant_code"] == "FW_VULA_WITH_EST_HIGH_UP"
+
+    @respx.mock
+    @pytest.mark.parametrize("address_data", [None, "", "   "])
+    async def test_r4b11_missing_address_data_appends_missing_catalog_caveat(
+        self,
+        address_data: str | None,
+    ) -> None:
+        """R4B-11: IsAvailable=True without AddressData appends an explanatory caveat."""
+        _mock_5step_aruba(
+            respx,
+            cities=[{"CityCode": "15146", "CityName": "MILANO", "CityNameDisplay": "MILANO (MI)"}],
+            addresses=[
+                {"AddressCode": "ADDR_1", "AddressName": "VIA TORINO", "Descriptor": "SD_1"}
+            ],
+            house_numbers=[
+                {
+                    "HouseNumberCode": "EGON_2",
+                    "HouseNumberName": "2",
+                    "IsExactMatch": True,
+                    "IsRealAddress": True,
+                    "Descriptor": "ND_2",
+                }
+            ],
+            availability={
+                "IsAvailable": True,
+                "TechnologyCode": "FTTH",
+                "AddressData": address_data,
+                "IsOnPianetaFibra": False,
+            },
+            catalog=None,
+        )
+        catalog_route = respx.post(f"{ARUBA_API_BASE}/GetCatalog").mock(
+            return_value=httpx.Response(500)
+        )
+
+        client = ArubaClient()
+        result = await client.check_address(MILANO, "Via Torino", "2")
+        assert result.status == "ok"
+        assert result.ftth_status == "available"
+        assert result.best_technology == "FTTH"
+        assert not catalog_route.called
+        assert (
+            "Aruba confirmed availability but returned no catalog details "
+            "(missing AddressData or PlanConfigurations)."
+        ) in result.caveats
+
+    @respx.mock
+    @pytest.mark.parametrize("tech_code", ["FTTH", "FTTC", "FWA"])
+    @pytest.mark.parametrize("catalog_payload", [{"PlanConfigurations": []}, {}])
+    async def test_r4b11_empty_plan_configurations_appends_missing_catalog_caveat(
+        self,
+        tech_code: str,
+        catalog_payload: dict[str, Any],
+    ) -> None:
+        """R4B-11: empty or missing PlanConfigurations appends an explanatory caveat."""
+        _mock_5step_aruba(
+            respx,
+            cities=[{"CityCode": "16246", "CityName": "ZOGNO", "CityNameDisplay": "ZOGNO (BG)"}],
+            addresses=[{"AddressCode": "ADDR_1", "AddressName": "VIA ROMA", "Descriptor": "SD_1"}],
+            house_numbers=[
+                {
+                    "HouseNumberCode": "EGON_1",
+                    "HouseNumberName": "1",
+                    "IsExactMatch": True,
+                    "IsRealAddress": True,
+                    "Descriptor": "ND_1",
+                }
+            ],
+            availability={
+                "IsAvailable": True,
+                "TechnologyCode": tech_code,
+                "AddressData": "ENC_VALID",
+                "IsOnPianetaFibra": False,
+            },
+            catalog=catalog_payload,
+        )
+
+        client = ArubaClient()
+        result = await client.check_address(ZOGNO, "Via Roma", "1")
+        assert result.status == "ok"
+        assert result.best_technology == tech_code
+        assert (
+            "Aruba confirmed availability but returned no catalog details "
+            "(missing AddressData or PlanConfigurations)."
+        ) in result.caveats

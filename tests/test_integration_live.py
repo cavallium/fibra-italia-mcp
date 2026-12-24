@@ -201,6 +201,20 @@ class TestLiveCivicCoverage:
         assert resp.sources["aruba_live"].status == "not_found"
         assert resp.sources["agcom_visura_20m"].status == "not_found"
 
+    async def test_r4d4_milano_corso_v_emanuele_ii_1_initial_not_roman_five(
+        self,
+        live_service: FibraItaliaService,
+    ) -> None:
+        """R4D-4: 'Corso V. Emanuele II' matches FTTH without turning 'V.' into '5'."""
+        resp = await live_service.check_address_fiber(
+            comune="Milano",
+            indirizzo="Corso V. Emanuele II",
+            civico="1",
+        )
+        assert resp.status == "ok", f"Unexpected response: {resp.model_dump()}"
+        assert resp.verdict is not None
+        assert resp.verdict.ftth_available == "yes"
+
 
 class TestLiveMunicipalCoverage:
     async def test_milano_municipal_coverage(
@@ -346,3 +360,40 @@ class TestLiveMunicipalCoverage:
         for dt in populated:
             assert "12:00:00 AM" not in dt
             assert _ISO_DATE_RE.fullmatch(dt), f"Non-ISO BUL date: {dt!r}"
+
+    async def test_r4d1_trento_connetti_lot_15_fibercop_without_region_mismatch(
+        self,
+        live_service: FibraItaliaService,
+    ) -> None:
+        """R4D-1: P.A. Trento maps cleanly to Connetti Lot 15 FiberCop with zero region mismatch."""
+        resp = await live_service.get_municipality_coverage(comune="Trento")
+        assert resp.status == "ok", f"Unexpected response: {resp.model_dump()}"
+        assert resp.connetti is not None
+        assert resp.connetti.status == "ok"
+        assert resp.connetti.lot_id == "15"
+        assert resp.connetti.assigned_operator == "FiberCop"
+        assert not any("conflicting with istat region" in c.lower() for c in resp.connetti.caveats)
+
+    async def test_r4d2_none_torino_not_treated_as_placeholder_none(
+        self,
+        live_service: FibraItaliaService,
+    ) -> None:
+        """R4D-2: Municipality 'None' (001168, TO) resolves cleanly including BUL."""
+        resp = await live_service.get_municipality_coverage(comune="None", provincia="TO")
+        assert resp.status == "ok", f"Unexpected response: {resp.model_dump()}"
+        assert resp.municipality is not None
+        assert resp.municipality.codice_istat == "001168"
+        assert resp.bul is not None
+        assert resp.bul.status == "ok"
+
+    async def test_r4d3_montecopiolo_historic_041033_transfer_fallback(
+        self,
+        live_service: FibraItaliaService,
+    ) -> None:
+        """R4D-3: Montecopiolo retrieves active civici via historic 041033 transfer fallback."""
+        resp = await live_service.get_municipality_coverage(comune="Montecopiolo")
+        assert resp.status == "ok", f"Unexpected response: {resp.model_dump()}"
+        assert resp.connetti is not None
+        assert resp.connetti.status == "ok"
+        assert resp.connetti.civici_total is not None
+        assert resp.connetti.civici_total > 0

@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import asyncio
 import importlib
+import inspect
 import logging
 import time
-from collections.abc import AsyncGenerator, Coroutine
+from collections.abc import AsyncGenerator, Callable, Coroutine
 from contextlib import asynccontextmanager
+from dataclasses import dataclass
 from typing import Any, Literal
 
 import httpx
@@ -42,7 +44,7 @@ from fibra_italia_mcp.models import (
     ResponseStatus,
 )
 from fibra_italia_mcp.normalization import (
-    ParsedAddress,
+    CivicKey,
     is_ascii_digits,
     is_env_truthy,
     normalize_istat_code,
@@ -171,13 +173,35 @@ async def _gather_with_budget(
     return outcomes
 
 
+@dataclass(frozen=True, slots=True)
+class _ValidatedAddress:
+    street: str
+    civico: str
+    civic_key: CivicKey
+    unit_info: str | None = None
+
+
+def _contains_control_chars(value: str) -> bool:
+    return any(ord(ch) < 32 or ord(ch) == 127 for ch in value)
+
+
 def _validate_address_input(
     comune: str,
     indirizzo: str,
     civico: str | None,
     provincia: str | None,
     query: dict[str, Any],
-) -> tuple[ParsedAddress | None, AddressFiberResponse | None]:
+) -> tuple[_ValidatedAddress | None, AddressFiberResponse | None]:
+    if any(
+        val is not None and _contains_control_chars(val)
+        for val in (comune, indirizzo, civico, provincia)
+    ):
+        return None, AddressFiberResponse(
+            status="invalid_input",
+            query=query,
+            caveats=["Input contains disallowed control characters."],
+        )
+
     if not comune or not comune.strip() or not indirizzo or not indirizzo.strip():
         return None, AddressFiberResponse(
             status="invalid_input",
@@ -249,7 +273,15 @@ def _validate_address_input(
             ],
         )
 
-    return parsed, None
+    return (
+        _ValidatedAddress(
+            street=parsed.street,
+            civico=parsed.civico,
+            civic_key=parsed.civic_key,
+            unit_info=parsed.unit_info,
+        ),
+        None,
+    )
 
 
 def _validate_municipality_input(
@@ -257,6 +289,13 @@ def _validate_municipality_input(
     provincia: str | None,
     query: dict[str, Any],
 ) -> MunicipalityCoverageResponse | None:
+    if any(val is not None and _contains_control_chars(val) for val in (comune, provincia)):
+        return MunicipalityCoverageResponse(
+            status="invalid_input",
+            query=query,
+            caveats=["Input contains disallowed control characters."],
+        )
+
     if not comune or not comune.strip():
         return MunicipalityCoverageResponse(
             status="invalid_input",
@@ -536,9 +575,8 @@ class FibraItaliaService:
         parsed, invalid_resp = _validate_address_input(comune, indirizzo, civico, provincia, query)
         if invalid_resp is not None:
             return invalid_resp
-        assert parsed is not None
-        assert parsed.civic_key is not None
-        assert parsed.civico is not None
+        if parsed is None:
+            raise RuntimeError("Address validation returned neither parsed address nor error")
 
         query["parsed_street"] = parsed.street
         query["parsed_civico"] = parsed.civico
@@ -574,7 +612,8 @@ class FibraItaliaService:
         )
         if early is not None:
             return early
-        assert municipality is not None
+        if municipality is None:
+            raise RuntimeError("Municipality resolution returned neither municipality nor error")
 
         if parsed.unit_info:
             caveats.append(
@@ -643,14 +682,11 @@ class FibraItaliaService:
         self,
         *,
         municipality: MunicipalityRef,
-        parsed: ParsedAddress,
+        parsed: _ValidatedAddress,
         include_live_check: bool,
         deadline: float,
         caveats: list[str],
     ) -> dict[str, CivicSourceResult]:
-        assert parsed.civic_key is not None
-        assert parsed.civico is not None
-
         effective_live = include_live_check and not self.institutional_only
         coros: dict[str, Coroutine[Any, Any, Any]] = {
             "agcom_visura_20m": self.agcom.check_address(
@@ -664,7 +700,7 @@ class FibraItaliaService:
                 parsed.civic_key,
             ),
         }
-        live_result: CivicSourceResult | None = None
+        skipped_live_reason: str | None = None
         if effective_live:
             coros["aruba_live"] = self.aruba.check_address(
                 municipality,
@@ -672,22 +708,23 @@ class FibraItaliaService:
                 parsed.civico,
                 civic_key=parsed.civic_key,
             )
+        elif self.institutional_only:
+            skipped_live_reason = "Disabled by FIBRA_ITALIA_INSTITUTIONAL_ONLY environment setting."
+            caveats.append(skipped_live_reason)
         else:
-            if self.institutional_only:
-                reason = "Disabled by FIBRA_ITALIA_INSTITUTIONAL_ONLY environment setting."
-                caveats.append(reason)
-            else:
-                reason = "Skipped because include_live_check=False."
-            live_result = _civic_skipped_result("aruba_live", "live_commercial", reason)
+            skipped_live_reason = "Skipped because include_live_check=False."
 
         remaining_budget = max(0.0, deadline - time.monotonic())
         outcomes = await _gather_with_budget(coros, timeout=remaining_budget)
 
-        if effective_live:
+        if skipped_live_reason is None:
             live_result = _unwrap_civic_outcome(
                 outcomes, "aruba_live", "aruba_live", "live_commercial", "Aruba live check"
             )
-        assert live_result is not None
+        else:
+            live_result = _civic_skipped_result(
+                "aruba_live", "live_commercial", skipped_live_reason
+            )
 
         grid_result = _unwrap_civic_outcome(
             outcomes,
@@ -746,7 +783,8 @@ class FibraItaliaService:
         )
         if early is not None:
             return early
-        assert municipality is not None
+        if municipality is None:
+            raise RuntimeError("Municipality resolution returned neither municipality nor error")
 
         coros: dict[str, Coroutine[Any, Any, Any]] = {
             "agcom": self.agcom.get_municipality_stats(municipality),
@@ -838,6 +876,33 @@ def _build_fastmcp_instance(
             return FastMCP("fibra-italia-mcp", **server_kwargs)
 
 
+def _tool_accepts_annotations(tool_decorator: Any) -> bool:
+    try:
+        sig = inspect.signature(tool_decorator)
+    except (TypeError, ValueError):
+        return True
+    if "annotations" in sig.parameters:
+        return True
+    return any(param.kind == inspect.Parameter.VAR_KEYWORD for param in sig.parameters.values())
+
+
+def _register_tool(
+    mcp: Any,
+    fn: Callable[..., Any],
+    *,
+    annotations: Any = None,
+) -> Any:
+    if annotations is not None and _tool_accepts_annotations(mcp.tool):
+        try:
+            return mcp.tool(annotations=annotations)(fn)
+        except TypeError:
+            logger.debug(
+                "MCP SDK tool() rejected annotations kwarg; registering %s without annotations",
+                getattr(fn, "__name__", "<tool>"),
+            )
+    return mcp.tool()(fn)
+
+
 def create_mcp_server(service: FibraItaliaService | None = None) -> FastMCP:
     """Create the fibra-italia-mcp server exposing strictly 2 MCP tools."""
 
@@ -875,13 +940,6 @@ def create_mcp_server(service: FibraItaliaService | None = None) -> FastMCP:
             return service, False
         return FibraItaliaService(), True
 
-    tool_kwargs: dict[str, Any] = (
-        {"annotations": _READ_ONLY_TOOL_ANNOTATIONS}
-        if _READ_ONLY_TOOL_ANNOTATIONS is not None
-        else {}
-    )
-
-    @mcp.tool(**tool_kwargs)
     async def check_address_fiber(
         comune: str,
         indirizzo: str,
@@ -925,7 +983,6 @@ def create_mcp_server(service: FibraItaliaService | None = None) -> FastMCP:
             if should_close:
                 await svc.aclose()
 
-    @mcp.tool(**tool_kwargs)
     async def get_municipality_coverage(
         comune: str,
         provincia: str | None = None,
@@ -958,6 +1015,9 @@ def create_mcp_server(service: FibraItaliaService | None = None) -> FastMCP:
         finally:
             if should_close:
                 await svc.aclose()
+
+    _register_tool(mcp, check_address_fiber, annotations=_READ_ONLY_TOOL_ANNOTATIONS)
+    _register_tool(mcp, get_municipality_coverage, annotations=_READ_ONLY_TOOL_ANNOTATIONS)
 
     return mcp
 

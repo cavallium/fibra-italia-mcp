@@ -5,8 +5,10 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
 import time
 from collections import OrderedDict
+from collections.abc import Callable
 from typing import Any
 
 import httpx
@@ -36,6 +38,8 @@ _RESOLVED_CITY_IDS_MAXSIZE: int = 512
 _PLACEHOLDER_SENTINELS: frozenset[str] = frozenset(
     {"-", "--", "\u2014", "\u2013", "n/a", "na", "null", "none"}
 )
+_NAME_PLACEHOLDER_SENTINELS: frozenset[str] = frozenset({"-", "--", "\u2014", "\u2013"})
+_SAFE_BUL_ID_RE = re.compile(r"^[A-Za-z0-9_-]+$")
 _STATUS_KEYS: tuple[str, ...] = ("status", "stato", "state", "label", "value", "name")
 
 
@@ -49,6 +53,47 @@ def _clean_str(value: Any) -> str | None:
     if not s or s.lower() in _PLACEHOLDER_SENTINELS:
         return None
     return s
+
+
+def _clean_name_str(value: Any) -> str | None:
+    """Extract a place name (accepting real municipality names like 'None', TO)."""
+    if value is None or isinstance(value, bool):
+        return None
+    if not isinstance(value, (str, int, float)):
+        return None
+    s = str(value).strip()
+    if not s or s in _NAME_PLACEHOLDER_SENTINELS:
+        return None
+    return s
+
+
+def _clean_bul_id(value: Any) -> str | None:
+    """Extract a strict URL/cache-safe BUL region_id or city_id, rejecting bools and traversal."""
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, float):
+        if not value.is_integer():
+            return None
+        s = str(int(value))
+    elif isinstance(value, (int, str)):
+        s = str(value).strip()
+    else:
+        return None
+    if not s or not _SAFE_BUL_ID_RE.fullmatch(s):
+        return None
+    return s
+
+
+def _first_clean(
+    cleaner: Callable[[Any], str | None],
+    *values: Any,
+) -> str | None:
+    """Return the first non-None cleaned value without short-circuiting on placeholders."""
+    for value in values:
+        cleaned = cleaner(value)
+        if cleaned is not None:
+            return cleaned
+    return None
 
 
 def _clean_status(value: Any, *, _depth: int = 0) -> str | None:
@@ -69,8 +114,8 @@ def _clean_date(value: Any) -> str | None:
     raw = _clean_str(value)
     if raw is None:
         return None
-    # Live BUL payloads emit US .NET month-first dates ('M/D/YYYY 12:00:00 AM')
-    return normalize_iso_date(raw, prefer_day_first=False)
+    # Auto-detect: .NET AM/PM & 2-digit M/D/YY parse month-first; 4-digit DD/MM/YYYY day-first.
+    return normalize_iso_date(raw)
 
 
 def _autonomous_province_role(municipality: MunicipalityRef) -> str | None:
@@ -173,61 +218,67 @@ def _extract_work_dates(section: Any) -> dict[str, str | None]:
     raw_dates = section.get("dates")
     dates: dict[str, Any] = raw_dates if isinstance(raw_dates, dict) else {}
 
-    status = (
-        _clean_status(section.get("status"))
-        or _clean_status(section.get("state"))
-        or _clean_status(section.get("stato"))
+    status = _first_clean(
+        _clean_status,
+        section.get("status"),
+        section.get("state"),
+        section.get("stato"),
     )
 
-    plan_start = _clean_date(
-        dates.get("data_prevista_avvio_lavori")
-        or section.get("data_prevista_avvio_lavori")
-        or section.get("plan_start")
-        or section.get("planned_start")
-        or section.get("scheduled_start")
-        or section.get("start_plan")
-        or plan.get("start")
+    plan_start = _first_clean(
+        _clean_date,
+        dates.get("data_prevista_avvio_lavori"),
+        section.get("data_prevista_avvio_lavori"),
+        section.get("plan_start"),
+        section.get("planned_start"),
+        section.get("scheduled_start"),
+        section.get("start_plan"),
+        plan.get("start"),
     )
-    plan_end = _clean_date(
-        dates.get("data_prevista_chiusura_lavori")
-        or section.get("data_prevista_chiusura_lavori")
-        or section.get("plan_end")
-        or section.get("planned_end")
-        or section.get("scheduled_end")
-        or section.get("end_plan")
-        or plan.get("end")
+    plan_end = _first_clean(
+        _clean_date,
+        dates.get("data_prevista_chiusura_lavori"),
+        section.get("data_prevista_chiusura_lavori"),
+        section.get("plan_end"),
+        section.get("planned_end"),
+        section.get("scheduled_end"),
+        section.get("end_plan"),
+        plan.get("end"),
     )
-    actual_start = _clean_date(
-        dates.get("data_apertura_cantiere")
-        or dates.get("data_effettiva_avvio_lavori")
-        or section.get("data_apertura_cantiere")
-        or section.get("data_effettiva_avvio_lavori")
-        or section.get("actual_start")
-        or section.get("real_start")
-        or section.get("start_work")
-        or section.get("start_date")
-        or actual.get("start")
+    actual_start = _first_clean(
+        _clean_date,
+        dates.get("data_apertura_cantiere"),
+        dates.get("data_effettiva_avvio_lavori"),
+        section.get("data_apertura_cantiere"),
+        section.get("data_effettiva_avvio_lavori"),
+        section.get("actual_start"),
+        section.get("real_start"),
+        section.get("start_work"),
+        section.get("start_date"),
+        actual.get("start"),
     )
-    actual_end = _clean_date(
-        dates.get("data_chiusura_cantiere")
-        or dates.get("data_effettiva_chiusura_lavori")
-        or section.get("data_chiusura_cantiere")
-        or section.get("data_effettiva_chiusura_lavori")
-        or section.get("actual_end")
-        or section.get("real_end")
-        or section.get("end_work")
-        or section.get("end_date")
-        or actual.get("end")
+    actual_end = _first_clean(
+        _clean_date,
+        dates.get("data_chiusura_cantiere"),
+        dates.get("data_effettiva_chiusura_lavori"),
+        section.get("data_chiusura_cantiere"),
+        section.get("data_effettiva_chiusura_lavori"),
+        section.get("actual_end"),
+        section.get("real_end"),
+        section.get("end_work"),
+        section.get("end_date"),
+        actual.get("end"),
     )
-    operability_date = _clean_date(
-        dates.get("data_prevista_operativita")
-        or dates.get("data_operativita")
-        or dates.get("data_collaudo")
-        or section.get("data_prevista_operativita")
-        or section.get("data_operativita")
-        or section.get("operability_date")
-        or section.get("operability")
-        or section.get("data_collaudo")
+    operability_date = _first_clean(
+        _clean_date,
+        dates.get("data_prevista_operativita"),
+        dates.get("data_operativita"),
+        dates.get("data_collaudo"),
+        section.get("data_prevista_operativita"),
+        section.get("data_operativita"),
+        section.get("operability_date"),
+        section.get("operability"),
+        section.get("data_collaudo"),
     )
 
     return {
@@ -278,12 +329,21 @@ def _validate_bul_json_bytes(
 def _match_region_id(regions_payload: Any, municipality: MunicipalityRef) -> str | None:
     regions = _extract_list_items(regions_payload)
     for reg in regions:
-        reg_name = _clean_str(
-            reg.get("name") or reg.get("region_name") or reg.get("nome") or reg.get("denominazione")
+        reg_name = _first_clean(
+            _clean_name_str,
+            reg.get("name"),
+            reg.get("region_name"),
+            reg.get("nome"),
+            reg.get("denominazione"),
         )
-        reg_id_val = reg.get("id") or reg.get("region_id") or reg.get("cod_reg")
-        if reg_name and reg_id_val is not None and _regions_match(reg_name, municipality):
-            return str(reg_id_val).strip()
+        reg_id = _first_clean(
+            _clean_bul_id,
+            reg.get("id"),
+            reg.get("region_id"),
+            reg.get("cod_reg"),
+        )
+        if reg_name and reg_id is not None and _regions_match(reg_name, municipality):
+            return reg_id
 
     # Live BUL /regions omits region_id="4" (Bolzano, 116 comuni) and lists only "21" (Trento)
     pa_role = _autonomous_province_role(municipality)
@@ -295,8 +355,13 @@ def _match_region_id(regions_payload: Any, municipality: MunicipalityRef) -> str
     if is_ascii_digits(municipality.codice_regione):
         target_reg_int = str(int(municipality.codice_regione))
         for reg in regions:
-            reg_id_val = reg.get("id") or reg.get("region_id") or reg.get("cod_reg")
-            if reg_id_val is not None and str(reg_id_val).strip() == target_reg_int:
+            reg_id = _first_clean(
+                _clean_bul_id,
+                reg.get("id"),
+                reg.get("region_id"),
+                reg.get("cod_reg"),
+            )
+            if reg_id == target_reg_int:
                 return target_reg_int
 
     return None
@@ -305,16 +370,25 @@ def _match_region_id(regions_payload: Any, municipality: MunicipalityRef) -> str
 def _match_city_id(cities_payload: Any, municipality: MunicipalityRef) -> str | None:
     target_variants = bilingual_name_variants(municipality.comune)
     for city in _extract_list_items(cities_payload):
-        city_name = _clean_str(
-            city.get("name") or city.get("city_name") or city.get("comune") or city.get("nome")
+        city_name = _first_clean(
+            _clean_name_str,
+            city.get("name"),
+            city.get("city_name"),
+            city.get("comune"),
+            city.get("nome"),
         )
-        cid = city.get("city_id") or city.get("id") or city.get("pro_com")
+        cid = _first_clean(
+            _clean_bul_id,
+            city.get("city_id"),
+            city.get("id"),
+            city.get("pro_com"),
+        )
         if (
             city_name
             and cid is not None
             and bool(bilingual_name_variants(city_name) & target_variants)
         ):
-            return str(cid).strip()
+            return cid
     return None
 
 
@@ -398,6 +472,8 @@ class BulClient:
         url: str,
         *,
         allow_empty_as_not_found: bool = False,
+        require_non_empty_list: bool = False,
+        require_city_properties: bool = False,
     ) -> bytes:
         raw = await fetch_bytes_limited(
             self._client,
@@ -405,7 +481,11 @@ class BulClient:
             url,
             max_bytes=MAX_HTTP_BYTES,
         )
-        _validate_bul_json_bytes(raw, allow_empty_as_not_found=allow_empty_as_not_found)
+        payload = _validate_bul_json_bytes(raw, allow_empty_as_not_found=allow_empty_as_not_found)
+        if require_city_properties and _extract_city_properties(payload) is None:
+            raise _EmptyBulCityBodyError("BUL city endpoint returned no city properties")
+        if require_non_empty_list and not _extract_list_items(payload):
+            raise ValueError("BUL list endpoint returned an empty list")
         return raw
 
     async def _fetch_json_cached(
@@ -416,7 +496,11 @@ class BulClient:
         raw, is_stale, stale_age = await self._cache.get_or_fetch(
             cache_key,
             BUL_TTL_SECONDS,
-            lambda: self._fetch_validated_json_bytes(url, allow_empty_as_not_found=False),
+            lambda: self._fetch_validated_json_bytes(
+                url,
+                allow_empty_as_not_found=False,
+                require_non_empty_list=True,
+            ),
         )
         return _validate_bul_json_bytes(raw), is_stale, stale_age
 
@@ -436,14 +520,17 @@ class BulClient:
             return None
 
         region_id = _match_region_id(regions_payload, municipality)
-        if region_id is None:
+        if region_id is None or not _SAFE_BUL_ID_RE.fullmatch(region_id):
             return None
 
-        cached_cities = await asyncio.to_thread(
-            self._cache.get,
-            f"bul_region_{region_id}_cities.json",
-            BUL_TTL_SECONDS,
-        )
+        try:
+            cached_cities = await asyncio.to_thread(
+                self._cache.get,
+                f"bul_region_{region_id}_cities.json",
+                BUL_TTL_SECONDS,
+            )
+        except ValueError:
+            return None
         if cached_cities is None:
             return None
         try:
@@ -466,7 +553,7 @@ class BulClient:
             caveats.append(f"BUL regions index served from stale cache (age: {int(stale_age)}s).")
 
         region_id = _match_region_id(regions_payload, municipality)
-        if region_id is None:
+        if region_id is None or not _SAFE_BUL_ID_RE.fullmatch(region_id):
             return None, caveats
 
         cities_payload, c_stale, c_age = await self._fetch_json_cached(
@@ -484,6 +571,8 @@ class BulClient:
         self,
         city_id: str,
     ) -> tuple[dict[str, Any] | None, bool, float]:
+        if not _SAFE_BUL_ID_RE.fullmatch(city_id):
+            return None, False, 0.0
         url = BUL_CITY_URL.format(city_id=city_id)
         try:
             raw, is_stale, stale_age = await self._cache.get_or_fetch(
@@ -492,6 +581,7 @@ class BulClient:
                 lambda: self._fetch_validated_json_bytes(
                     url,
                     allow_empty_as_not_found=True,
+                    require_city_properties=True,
                 ),
             )
         except httpx.HTTPStatusError as exc:
@@ -499,7 +589,7 @@ class BulClient:
                 return None, False, 0.0
             raise
         except _EmptyBulCityBodyError:
-            # BUL API returns HTTP 200 with an empty body for unknown/reformed city IDs
+            # BUL API returns HTTP 200 with an empty body/payload for unknown/reformed city IDs
             # (and no valid stale cache entry existed to fall back to)
             return None, False, 0.0
         payload = _validate_bul_json_bytes(raw)

@@ -1360,3 +1360,453 @@ def test_r3cr3_connetti_nfd_combining_marks_in_token_spans_and_locality_strip() 
         )
         == "VIA ROMA 10"
     )
+
+
+async def test_r4d1_r4d3_connetti_pa_trento_code21_and_historic_stub_transfer(
+    tmp_path: Path,
+) -> None:
+    """R4D-1 & R4D-3: P.A. Trento code '21' compatible; 099030/099031 stub -> historic row."""
+    lotti_csv = (
+        "lotto,istatRegione,regione,operatore,valore,obiettivo\n"
+        "15,04,BOLZANO,FiberCop S.p.A.,32000000,19000\n"
+        "15,21,TRENTO,FiberCop S.p.A.,32000000,19000\n"
+        "3,11,MARCHE,FiberCop S.p.A.,73000000,280000\n"
+        "9,08,EMILIA ROMAGNA,Open Fiber S.p.A.,160000000,138000\n"
+        "1,20,SARDEGNA,FiberCop S.p.A.,350000000,330000\n"
+        "8,19,SICILIA,Open Fiber S.p.A.,155000000,208000\n"
+        "4,01,PIEMONTE,FiberCop S.p.A.,80000000,197000\n"
+    )
+    comuni_csv = (
+        "procom2021,comune,regione,istatRegione,"
+        "piano-italia-1-giga_connesso,piano-italia-1-giga_in-esecuzione,"
+        "piano-italia-1-giga_in-progettazione,piano-italia-1-giga_da-bando,"
+        "piano-italia-1-giga_attivo,piano-italia-1-giga_annullato\n"
+        "22205,TRENTO,TRENTO,21,641,0,0,0,0,369\n"
+        "41033,MONTECOPIOLO,MARCHE,11,85,0,0,0,0,47\n"
+        "99030,MONTECOPIOLO,EMILIA ROMAGNA,08,0,0,0,0,0,0\n"
+        "41060,SASSOFELTRIO,MARCHE,11,75,0,0,0,0,37\n"
+        "99031,SASSOFELTRIO,EMILIA ROMAGNA,08,0,0,0,0,0,0\n"
+        "90092,SAN TEODORO,SARDEGNA,20,246,50,10,0,0,4\n"
+        "83090,SAN TEODORO,SARDEGNA,20,0,0,0,0,0,0\n"
+        "22165,SAMONE,TRENTO,21,30,5,0,0,0,2\n"
+    )
+    montecopiolo_civici_csv = (
+        "pianoKey,codiceUnivoco,lotto,regione,provincia,comune,procom2021,"
+        "denominazione,categoria,indirizzo,stato,statoEsitoWalkin,"
+        "dataAttivazione,istatRegione,indirizzoFull,statoOperativo1G\n"
+        "piano-italia-1-giga,150410330000001,3,Marche,PU,Montecopiolo,41033,,,VIA ROMA 1,"
+        "Connesso,Esistente,05/06/2026,11,VIA ROMA 1 MONTECOPIOLO PU,Vendibile\n"
+    )
+    trento_ref = make_municipality(
+        codice_istat="022205",
+        comune="Trento",
+        provincia="Trento",
+        sigla_provincia="TN",
+        regione="Trentino-Alto Adige/Südtirol",
+        codice_regione="04",
+        codice_catastale="L378",
+    )
+    montecopiolo_ref = make_municipality(
+        codice_istat="099030",
+        comune="Montecopiolo",
+        provincia="Rimini",
+        sigla_provincia="RN",
+        regione="Emilia-Romagna",
+        codice_regione="08",
+        codice_catastale="F478",
+    )
+    sassofeltrio_ref = make_municipality(
+        codice_istat="099031",
+        comune="Sassofeltrio",
+        provincia="Rimini",
+        sigla_provincia="RN",
+        regione="Emilia-Romagna",
+        codice_regione="08",
+        codice_catastale="I460",
+    )
+    san_teodoro_me = make_municipality(
+        codice_istat="083090",
+        comune="San Teodoro",
+        provincia="Messina",
+        sigla_provincia="ME",
+        regione="Sicilia",
+        codice_regione="19",
+        codice_catastale="I328",
+    )
+    samone_to = make_municipality(
+        codice_istat="001235",
+        comune="Samone",
+        provincia="Torino",
+        sigla_provincia="TO",
+        regione="Piemonte",
+        codice_regione="01",
+        codice_catastale="H753",
+    )
+
+    with respx.mock(assert_all_called=True) as mock:
+        mock.get(CONNETTI_COMUNI_URL).mock(return_value=httpx.Response(200, text=comuni_csv))
+        mock.get(CONNETTI_LOTTI_URL).mock(return_value=httpx.Response(200, text=lotti_csv))
+        mock.get(CONNETTI_COMUNE_CIVICI_URL.format(procom="41033")).mock(
+            return_value=httpx.Response(200, text=montecopiolo_civici_csv)
+        )
+        async with create_stateless_client() as client:
+            connetti = ConnettiClient(client, DiskCache(tmp_path))
+
+            # R4D-1: P.A. Trento (code 21 in Connetti vs 04 in ISTAT) -> NO region mismatch!
+            tn_stats, tn_procom = await connetti.get_municipality_stats(trento_ref)
+            assert tn_stats.status == "ok"
+            assert tn_procom == "22205"
+            assert tn_stats.lot_id == "15"
+            assert tn_stats.assigned_operator == "FiberCop"
+            assert not any("conflicting with istat region" in c.lower() for c in tn_stats.caveats)
+
+            # R4D-3: Montecopiolo 099030 stub -> resolves historic 041033 (85 active) + civic lookup
+            mc_stats, mc_procom = await connetti.get_municipality_stats(montecopiolo_ref)
+            assert mc_stats.status == "ok"
+            assert mc_procom == "41033"
+            assert mc_stats.procom_2021 == "041033"
+            assert mc_stats.civici_total == 85
+            assert any("041033" in c for c in mc_stats.caveats)
+
+            mc_civic = await connetti.check_address(montecopiolo_ref, "Via Roma", CivicKey("1"))
+            assert mc_civic.status == "ok"
+            assert mc_civic.ftth_status == "available"
+            # R4B-7: 4-digit non-AM/PM DD/MM/YYYY parses day-first -> 2026-06-05!
+            assert mc_civic.data_date == "2026-06-05"
+
+            # R4D-3: Sassofeltrio 099031 stub -> resolves historic 041060 (75 active)
+            sf_stats, sf_procom = await connetti.get_municipality_stats(sassofeltrio_ref)
+            assert sf_stats.status == "ok"
+            assert sf_procom == "41060"
+            assert sf_stats.procom_2021 == "041060"
+            assert sf_stats.civici_total == 75
+
+            # Genuine mismatch (San Teodoro ME) still flagged, NOT redirected to Sardegna 090092!
+            st_stats, st_procom = await connetti.get_municipality_stats(san_teodoro_me)
+            assert st_stats.status == "ok"
+            assert st_procom == "83090"
+            assert st_stats.civici_total == 0
+            assert st_stats.lot_id == "8"
+            assert any("conflicting with istat region" in c.lower() for c in st_stats.caveats)
+
+            # Absent homonym (Samone TO) MUST NOT match Samone TN!
+            sm_stats, sm_procom = await connetti.get_municipality_stats(samone_to)
+            assert sm_stats.status == "not_found"
+            assert sm_procom is None
+
+
+async def test_r4cr2_adjacent_region_homonym_livo_never_redirects(tmp_path: Path) -> None:
+    """R4-CR2: Livo (013130, CO, 0 civici) must NEVER redirect to Livo (022106, TN)."""
+    lotti_csv = (
+        "lotto,istatRegione,regione,operatore,valore,obiettivo\n"
+        "12,03,LOMBARDIA,Open Fiber S.p.A.,400000000,350000\n"
+        "15,21,TRENTO,FiberCop S.p.A.,32000000,19000\n"
+    )
+    comuni_csv = (
+        "procom2021,comune,regione,istatRegione,"
+        "piano-italia-1-giga_connesso,piano-italia-1-giga_in-esecuzione,"
+        "piano-italia-1-giga_in-progettazione,piano-italia-1-giga_da-bando,"
+        "piano-italia-1-giga_attivo,piano-italia-1-giga_annullato\n"
+        "13130,LIVO,LOMBARDIA,03,0,0,0,0,0,0\n"
+        "22106,LIVO,TRENTO,21,42,3,0,0,0,5\n"
+    )
+    livo_co = make_municipality(
+        codice_istat="013130",
+        comune="Livo",
+        provincia="Como",
+        sigla_provincia="CO",
+        regione="Lombardia",
+        codice_regione="03",
+        codice_catastale="E623",
+    )
+    livo_tn = make_municipality(
+        codice_istat="022106",
+        comune="Livo",
+        provincia="Trento",
+        sigla_provincia="TN",
+        regione="Trentino-Alto Adige/Südtirol",
+        codice_regione="04",
+        codice_catastale="E624",
+    )
+
+    with respx.mock(assert_all_called=True) as mock:
+        mock.get(CONNETTI_COMUNI_URL).mock(return_value=httpx.Response(200, text=comuni_csv))
+        mock.get(CONNETTI_LOTTI_URL).mock(return_value=httpx.Response(200, text=lotti_csv))
+        async with create_stateless_client() as client:
+            connetti = ConnettiClient(client, DiskCache(tmp_path))
+
+            co_stats, co_procom = await connetti.get_municipality_stats(livo_co)
+            assert co_stats.status == "ok"
+            assert co_procom == "13130"
+            assert co_stats.procom_2021 == "013130"
+            assert co_stats.civici_total == 0
+            assert co_stats.lot_id == "12"
+            assert co_stats.assigned_operator == "Open Fiber"
+            assert not any("022106" in c for c in co_stats.caveats)
+
+            tn_stats, tn_procom = await connetti.get_municipality_stats(livo_tn)
+            assert tn_stats.status == "ok"
+            assert tn_procom == "22106"
+            assert tn_stats.procom_2021 == "022106"
+            assert tn_stats.civici_total == 45
+            assert tn_stats.lot_id == "15"
+            assert tn_stats.assigned_operator == "FiberCop"
+
+
+async def test_r4b6_r4b8_r4b12_connetti_5digit_civic_sardegna_sigle_stale_and_neg_cache(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R4B-6, R4B-8, R4B-12: 5-digit civic preserved, Sardegna sigle, duplicate rank, neg-cache."""
+    from fibra_italia_mcp.cache import CachedDatasetLoader
+    from fibra_italia_mcp.sources import connetti as connetti_mod
+    from fibra_italia_mcp.sources.connetti import _parse_comuni_csv, _strip_trailing_locality
+
+    # R4B-6: 5-digit civic preserved in Steps 3 & 5; Sardegna 2026 sigla strips historic SS
+    assert (
+        _strip_trailing_locality(
+            "VIA AURELIA 10001 ZOGNO BG",
+            comune="Zogno",
+            provincia_sigla="BG",
+        )
+        == "VIA AURELIA 10001"
+    )
+    assert (
+        _strip_trailing_locality(
+            "VIA AURELIA 10001 BG",
+            comune="Zogno",
+            provincia_sigla="BG",
+        )
+        == "VIA AURELIA 10001"
+    )
+    assert (
+        _strip_trailing_locality(
+            "CORSO UMBERTO I 10 OLBIA SS",
+            comune="Olbia",
+            provincia_sigla="OT",
+        )
+        == "CORSO UMBERTO I 10"
+    )
+
+    # R4B-12: duplicate procom2021 keeps higher-ranked row instead of blindly overwriting
+    dup_csv = (
+        b"procom2021,comune,regione,istatRegione,"
+        b"piano-italia-1-giga_connesso,piano-italia-1-giga_in-esecuzione,"
+        b"piano-italia-1-giga_in-progettazione,piano-italia-1-giga_da-bando,"
+        b"piano-italia-1-giga_attivo,piano-italia-1-giga_annullato\n"
+        b"16246,Zogno,Lombardia,03,120,40,30,10,0,5\n"
+        b"16246,Zogno,Lombardia,03,0,0,0,0,0,0\n"
+    )
+    parsed_comuni = _parse_comuni_csv(dup_csv)
+    assert parsed_comuni[0]["016246"]["connesso"] == 120
+
+    # R4B-8 (stale per-comune digest reuse) + R4B-12 (403/404 negative cache + mismatch lot)
+    cache = DiskCache(tmp_path)
+    zogno_path = cache.put("connetti_comune_16246.csv", SAMPLE_ZOGNO_CIVICI_CSV.encode("utf-8"))
+    age_file(zogno_path, 48 * 3600)
+
+    civici_parses = 0
+    orig_civici_parse = connetti_mod._parse_comune_civici_csv
+
+    def _cnt_civici(data: bytes) -> list[dict[str, str]]:
+        nonlocal civici_parses
+        civici_parses += 1
+        return orig_civici_parse(data)
+
+    monkeypatch.setattr(connetti_mod, "_parse_comune_civici_csv", _cnt_civici)
+
+    with respx.mock(assert_all_called=True) as mock:
+        mock.get(CONNETTI_COMUNI_URL).mock(return_value=httpx.Response(200, text=SAMPLE_COMUNI_CSV))
+        mock.get(CONNETTI_LOTTI_URL).mock(return_value=httpx.Response(200, text=SAMPLE_LOTTI_CSV))
+        mock.get(CONNETTI_COMUNE_CIVICI_URL.format(procom="16246")).mock(
+            side_effect=[httpx.Response(503), httpx.Response(503)]
+        )
+        olbia_404_route = mock.get(CONNETTI_COMUNE_CIVICI_URL.format(procom="90047")).mock(
+            return_value=httpx.Response(404)
+        )
+        async with create_stateless_client() as client:
+            connetti = ConnettiClient(client, cache)
+            assert isinstance(connetti._comuni_loader, CachedDatasetLoader)
+            assert isinstance(connetti._lotti_loader, CachedDatasetLoader)
+
+            # Stale per-comune CSV parsed once even across repeated outage calls
+            r1 = await connetti.check_address(ZOGNO_REF, "Via Ripa", CivicKey("1"))
+            r2 = await connetti.check_address(ZOGNO_REF, "Via Roma", CivicKey("10", "A"))
+            assert r1.status == "ok"
+            assert r2.status == "ok"
+            assert civici_parses == 1
+
+            # 404 negative-cached: second lookup does NOT hit S3 again!
+            nf1 = await connetti.check_address(OLBIA_2026_REF, "Corso Umberto", CivicKey("1"))
+            nf2 = await connetti.check_address(OLBIA_2026_REF, "Corso Umberto", CivicKey("2"))
+            assert nf1.status == "not_found"
+            assert nf2.status == "not_found"
+            assert olbia_404_route.call_count == 1
+
+    # R4B-12: when region_mismatch is detected, civic result prefers ISTAT-resolved stats.lot_id
+    mismatch_lotti = (
+        "lotto,istatRegione,regione,operatore,valore,obiettivo\n"
+        "1,20,Sardegna,FiberCop S.p.A.,120000000,60000\n"
+        "8,19,Sicilia,Open Fiber S.p.A.,250000000,120000\n"
+    )
+    mismatch_comuni = (
+        "procom2021,comune,regione,istatRegione,"
+        "piano-italia-1-giga_connesso,piano-italia-1-giga_in-esecuzione,"
+        "piano-italia-1-giga_in-progettazione,piano-italia-1-giga_da-bando,"
+        "piano-italia-1-giga_attivo,piano-italia-1-giga_annullato\n"
+        "83090,SAN TEODORO,SARDEGNA,20,10,0,0,0,0,0\n"
+    )
+    mismatch_civici = (
+        "pianoKey,codiceUnivoco,lotto,regione,provincia,comune,procom2021,"
+        "denominazione,categoria,indirizzo,stato,statoEsitoWalkin,"
+        "dataAttivazione,istatRegione,indirizzoFull,statoOperativo1G\n"
+        "piano-italia-1-giga,150830900000001,1,Sardegna,ME,San Teodoro,83090,,,VIA ROMA 1,"
+        "Connesso,Esistente,2026-06-01,20,VIA ROMA 1 SAN TEODORO ME,Vendibile\n"
+    )
+    san_teodoro_me = make_municipality(
+        codice_istat="083090",
+        comune="San Teodoro",
+        provincia="Messina",
+        sigla_provincia="ME",
+        regione="Sicilia",
+        codice_regione="19",
+        codice_catastale="I328",
+    )
+    with respx.mock(assert_all_called=True) as mock:
+        mock.get(CONNETTI_COMUNI_URL).mock(return_value=httpx.Response(200, text=mismatch_comuni))
+        mock.get(CONNETTI_LOTTI_URL).mock(return_value=httpx.Response(200, text=mismatch_lotti))
+        mock.get(CONNETTI_COMUNE_CIVICI_URL.format(procom="83090")).mock(
+            return_value=httpx.Response(200, text=mismatch_civici)
+        )
+        async with create_stateless_client() as client:
+            connetti_mm = ConnettiClient(client, DiskCache(tmp_path / "mm"))
+            mm_civic = await connetti_mm.check_address(san_teodoro_me, "Via Roma", CivicKey("1"))
+    assert mm_civic.status == "ok"
+    assert mm_civic.details["lotto"] == "8"
+    assert mm_civic.wholesalers == ["Open Fiber"]
+
+
+async def test_r4d2_r4b3_r4b5_r4b7_r4c2_bul_none_city_fallbacks_empty_cache_dates_and_safe_ids(
+    tmp_path: Path,
+) -> None:
+    """R4D-2, R4B-3, R4B-5, R4B-7, R4C-2: 'None' city, fallbacks, empty JSON, safe IDs."""
+    from fibra_italia_mcp.sources.bul import (
+        _clean_date,
+        _extract_work_dates,
+        _match_city_id,
+        _match_region_id,
+    )
+
+    none_city_ref = make_municipality(
+        codice_istat="001168",
+        comune="None",
+        provincia="Torino",
+        sigla_provincia="TO",
+        regione="Piemonte",
+        codice_regione="01",
+        codice_catastale="F931",
+    )
+
+    # R4D-2: real municipality "None" (TO) MUST match in _match_city_id
+    assert _match_city_id([{"city_id": 1168, "name": "None"}], none_city_ref) == "1168"
+    # R4B-3: placeholder "-" / "N/A" must NOT short-circuit populated fallback name/date
+    assert _match_city_id([{"city_id": 1168, "name": "-", "comune": "None"}], none_city_ref) == (
+        "1168"
+    )
+    assert (
+        _match_region_id([{"id": 1, "name": "-", "region_name": "Piemonte"}], none_city_ref) == "1"
+    )
+
+    work = _extract_work_dates(
+        {
+            "status": "-",
+            "stato": "Collaudato",
+            "dates": {
+                "data_prevista_avvio_lavori": "-",
+                "data_apertura_cantiere": "N/A",
+            },
+            "plan_start": "05/06/2026",
+            "actual_start": "1/19/2024 12:00:00 AM",
+        }
+    )
+    assert work["status"] == "Collaudato"
+    # R4B-7: 4-digit non-AM/PM DD/MM/YYYY parses day-first; .NET AM/PM parses month-first
+    assert work["plan_start"] == "2026-06-05"
+    assert work["actual_start"] == "2024-01-19"
+    assert _clean_date("05/06/2026") == "2026-06-05"
+    assert _clean_date("7/6/2023 12:00:00 AM") == "2023-07-06"
+
+    # R4C-2: reject unsafe/traversal/bool IDs from remote JSON
+    assert _match_region_id([{"id": "../evil", "name": "Piemonte"}], none_city_ref) is None
+    assert _match_region_id([{"id": True, "name": "Piemonte"}], none_city_ref) is None
+    assert _match_city_id([{"city_id": "1168/../../x", "name": "None"}], none_city_ref) is None
+    assert _match_city_id([{"city_id": True, "name": "None"}], none_city_ref) is None
+
+    # R4B-5: empty {} / {"features": []} must NOT overwrite valid stale city cache,
+    # and empty [] must NOT overwrite valid stale regions/cities list cache!
+    cache = DiskCache(tmp_path)
+    valid_city = json.dumps(
+        {
+            "type": "FeatureCollection",
+            "features": [
+                {
+                    "type": "Feature",
+                    "properties": {
+                        "city_id": 16246,
+                        "work_progress": {"fiber": {"status": "Collaudato"}},
+                    },
+                }
+            ],
+        }
+    ).encode("utf-8")
+    city_p = cache.put("bul_city_16246.json", valid_city)
+    age_file(city_p, 48 * 3600)
+
+    valid_regions = json.dumps([{"id": 20, "name": "Sardegna"}]).encode("utf-8")
+    reg_p = cache.put("bul_regions.json", valid_regions)
+    age_file(reg_p, 48 * 3600)
+
+    with respx.mock(assert_all_called=True) as mock:
+        mock.get(BUL_CITY_URL.format(city_id="16246")).mock(
+            side_effect=[
+                httpx.Response(200, json={}),
+                httpx.Response(200, json={"type": "FeatureCollection", "features": []}),
+            ]
+        )
+        mock.get(BUL_CITY_URL.format(city_id="113017")).mock(
+            return_value=httpx.Response(200, json={"type": "FeatureCollection", "features": []})
+        )
+        mock.get(BUL_REGIONS_URL).mock(return_value=httpx.Response(200, json=[]))
+        mock.get(BUL_REGION_CITIES_URL.format(region_id="20")).mock(
+            return_value=httpx.Response(200, json=[{"city_id": 90047, "name": "Olbia"}])
+        )
+        mock.get(BUL_CITY_URL.format(city_id="90047")).mock(
+            return_value=httpx.Response(
+                200,
+                json={"properties": {"work_progress": {"fiber": {"status": "Terminato"}}}},
+            )
+        )
+        async with create_stateless_client() as client:
+            bul = BulClient(client, cache)
+            s_empty_obj = await bul.get_municipality_stats(ZOGNO_REF)
+            s_empty_fc = await bul.get_municipality_stats(ZOGNO_REF)
+            s_olbia = await bul.get_municipality_stats(OLBIA_2026_REF)
+
+    assert s_empty_obj.status == "ok"
+    assert s_empty_obj.fiber_status == "Collaudato"
+    assert s_empty_fc.status == "ok"
+    assert s_empty_fc.fiber_status == "Collaudato"
+    assert city_p.read_bytes() == valid_city
+    assert s_olbia.status == "ok"
+    assert s_olbia.bul_city_id == "90047"
+    assert reg_p.read_bytes() == valid_regions
+
+    # R4C-2: _resolve_city_id_from_cached_regions guards against ValueError from cache.get
+    bad_cache = DiskCache(tmp_path / "bad_reg")
+    bad_cache.put(
+        "bul_regions.json",
+        json.dumps([{"id": "../bad", "name": "Sardegna"}]).encode(),
+    )
+    async with create_stateless_client() as client:
+        bul_bad = BulClient(client, bad_cache)
+        assert await bul_bad._resolve_city_id_from_cached_regions(OLBIA_2026_REF) is None

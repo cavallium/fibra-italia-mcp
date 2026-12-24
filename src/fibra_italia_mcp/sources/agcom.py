@@ -4,18 +4,17 @@ from __future__ import annotations
 
 import asyncio
 import csv
-import hashlib
 import io
 import json
 import logging
+import math
 import re
-import time
-from collections.abc import Sequence
+from collections.abc import Callable, Iterator, Sequence
 from typing import Any
 
 import httpx
 
-from fibra_italia_mcp.cache import DiskCache, TTLLRUCache
+from fibra_italia_mcp.cache import CachedDatasetLoader, DiskCache, TTLLRUCache
 from fibra_italia_mcp.models import (
     AgcomMunicipalStats,
     CivicSourceResult,
@@ -210,22 +209,77 @@ def _unpack_agcom_csv_bundle(data: bytes) -> tuple[dict[str, Any] | None, bytes]
     if nl == -1:
         return None, data
     raw_meta = data[len(_CSV_BUNDLE_PREFIX) : nl]
+    body = data[nl + 1 :]
     try:
         parsed = json.loads(raw_meta.decode("utf-8"))
-        if isinstance(parsed, dict):
-            return parsed, data[nl + 1 :]
     except (UnicodeDecodeError, json.JSONDecodeError):
-        pass
-    return None, data
+        logger.warning("Corrupt AGCOM CSV metadata header; stripping header to parse CSV body")
+        return None, body
+    if isinstance(parsed, dict):
+        return parsed, body
+    logger.warning(
+        "Non-dict AGCOM CSV metadata header (%s); stripping header to parse CSV body",
+        type(parsed).__name__,
+    )
+    return None, body
+
+
+_ABSENT_TECH_VALUES: frozenset[str] = frozenset({"0", "0.0", "no", "assente"})
+_WEB_MERCATOR_HALF_EXTENT: float = 20037508.34
+_WEB_MERCATOR_WKIDS: frozenset[int] = frozenset({3857, 102100, 102113, 900913})
 
 
 def _clean_dash(value: Any) -> str | None:
-    if value is None:
+    if value is None or isinstance(value, bool):
         return None
     s = str(value).strip()
     if not s or s.lower() in {"-", "--", "\u2014", "\u2013", "n/a", "null", "none"}:
         return None
     return s
+
+
+def _clean_place_name(value: Any) -> str | None:
+    """Clean a geographic place name without discarding real names like 'None' (001168, TO)."""
+    if value is None or isinstance(value, bool):
+        return None
+    s = str(value).strip()
+    if not s or s in {"-", "--", "\u2014", "\u2013"}:
+        return None
+    return s
+
+
+def _clean_tech_best(value: Any) -> str | None:
+    """Clean AGCOM ftth_best/fttc_best values, treating bool/0/0.0/no/assente as absent."""
+    cleaned = _clean_dash(value)
+    if cleaned is None or cleaned.lower() in _ABSENT_TECH_VALUES:
+        return None
+    return cleaned
+
+
+def _extract_wkid(sr: Any) -> int | None:
+    """Extract a positive integer spatial reference WKID (preferring latestWkid over wkid)."""
+    if not isinstance(sr, dict):
+        return None
+    for key in ("latestWkid", "wkid"):
+        val = sr.get(key)
+        if isinstance(val, int) and not isinstance(val, bool) and val > 0:
+            return val
+    return None
+
+
+def _web_mercator_to_wgs84(x: float, y: float) -> tuple[float, float] | None:
+    """Convert EPSG:3857/102100 Web Mercator meters to WGS84 (lat, lon) degrees."""
+    if not (math.isfinite(x) and math.isfinite(y)):
+        return None
+    if abs(x) > _WEB_MERCATOR_HALF_EXTENT or abs(y) > _WEB_MERCATOR_HALF_EXTENT:
+        return None
+    lon = x * 180.0 / _WEB_MERCATOR_HALF_EXTENT
+    lat = math.degrees(
+        2.0 * math.atan(math.exp(y * math.pi / _WEB_MERCATOR_HALF_EXTENT)) - math.pi / 2.0
+    )
+    if not _is_valid_wgs84(lat, lon):
+        return None
+    return lat, lon
 
 
 def _parse_italian_pct(value: Any) -> float | None:
@@ -321,19 +375,25 @@ def _format_civic_query(civic_key: CivicKey) -> str:
     return base
 
 
-def _select_stage1_municipality(
-    suggestions: list[dict[str, Any]],
-    municipality: MunicipalityRef,
-) -> dict[str, Any] | None:
-    target_names = bilingual_name_variants(municipality.comune)
-    target_provs = bilingual_name_variants(municipality.provincia)
-    target_sigla = municipality.sigla_provincia.upper()
-
-    # Pass 1: exact normalized (or bilingual) comune + exact sigla or explicit provincia segment
+def _iter_valid_suggestions(suggestions: Any) -> Iterator[tuple[dict[str, Any], str]]:
+    """Yield (suggestion_dict, stripped_text) pairs for valid dict suggestions with magicKey."""
+    if not isinstance(suggestions, list):
+        return
     for sug in suggestions:
-        text = str(sug.get("text", "")).strip()
-        if not text or not sug.get("magicKey"):
+        if not isinstance(sug, dict):
             continue
+        text = str(sug.get("text", "")).strip()
+        if text and sug.get("magicKey"):
+            yield sug, text
+
+
+def _stage1_exact_match(
+    suggestions: Sequence[tuple[dict[str, Any], str]],
+    target_names: set[str],
+    target_provs: set[str],
+    target_sigla: str,
+) -> dict[str, Any] | None:
+    for sug, text in suggestions:
         sug_comune_raw = _extract_comune_from_suggestion(text)
         if not (bilingual_name_variants(sug_comune_raw) & target_names):
             continue
@@ -350,39 +410,58 @@ def _select_stage1_municipality(
             bool(bilingual_name_variants(part) & target_provs) for part in parts[1:]
         ):
             return sug
+    return None
 
-    # Pass 2: bounded Sardegna sigla-set fallback when regione == Sardegna
-    if normalize_text(municipality.regione) == "sardegna":
-        sardegna_matches: list[dict[str, Any]] = []
-        for sug in suggestions:
-            text = str(sug.get("text", "")).strip()
-            if not text or not sug.get("magicKey"):
-                continue
-            sug_comune_raw = _extract_comune_from_suggestion(text)
-            sug_sigla = _extract_sigla_from_text(text)
-            if (
-                bool(bilingual_name_variants(sug_comune_raw) & target_names)
-                and sug_sigla in SARDEGNA_PROV_SIGLE
-            ):
-                sardegna_matches.append(sug)
-        if len(sardegna_matches) == 1:
-            return sardegna_matches[0]
 
-    # Pass 3: unique suggestion with exact (or bilingual) comune and no sigla or conflicting parts
-    no_sigla_matches: list[dict[str, Any]] = []
-    for sug in suggestions:
-        text = str(sug.get("text", "")).strip()
-        if not text or not sug.get("magicKey"):
-            continue
+def _stage1_sardegna_match(
+    suggestions: Sequence[tuple[dict[str, Any], str]],
+    target_names: set[str],
+) -> dict[str, Any] | None:
+    matches = [
+        sug
+        for sug, text in suggestions
+        if bool(bilingual_name_variants(_extract_comune_from_suggestion(text)) & target_names)
+        and _extract_sigla_from_text(text) in SARDEGNA_PROV_SIGLE
+    ]
+    return matches[0] if len(matches) == 1 else None
+
+
+def _stage1_unique_no_sigla_match(
+    suggestions: Sequence[tuple[dict[str, Any], str]],
+    target_names: set[str],
+) -> dict[str, Any] | None:
+    matches: list[dict[str, Any]] = []
+    for sug, text in suggestions:
         if _extract_sigla_from_text(text) is not None:
             continue
         parts = [p.strip() for p in text.split(",") if p.strip()]
         if len(parts) == 1 and bool(bilingual_name_variants(parts[0]) & target_names):
-            no_sigla_matches.append(sug)
-    if len(no_sigla_matches) == 1:
-        return no_sigla_matches[0]
+            matches.append(sug)
+    return matches[0] if len(matches) == 1 else None
 
-    return None
+
+def _select_stage1_municipality(
+    suggestions: list[Any],
+    municipality: MunicipalityRef,
+) -> dict[str, Any] | None:
+    valid = list(_iter_valid_suggestions(suggestions))
+    target_names = bilingual_name_variants(municipality.comune)
+    target_provs = bilingual_name_variants(municipality.provincia)
+    target_sigla = municipality.sigla_provincia.upper()
+
+    # Pass 1: exact normalized (or bilingual) comune + exact sigla or explicit provincia segment
+    exact = _stage1_exact_match(valid, target_names, target_provs, target_sigla)
+    if exact is not None:
+        return exact
+
+    # Pass 2: bounded Sardegna sigla-set fallback when regione == Sardegna
+    if normalize_text(municipality.regione) == "sardegna":
+        sardegna = _stage1_sardegna_match(valid, target_names)
+        if sardegna is not None:
+            return sardegna
+
+    # Pass 3: unique suggestion with exact (or bilingual) comune and no sigla or conflicting parts
+    return _stage1_unique_no_sigla_match(valid, target_names)
 
 
 def _is_municipality_segment(segment: str, municipality: MunicipalityRef) -> bool:
@@ -438,7 +517,7 @@ def _extract_street_from_stage2(
 
 
 def _select_stage2_street(
-    suggestions: list[dict[str, Any]],
+    suggestions: list[Any],
     street: str,
     stage1_text: str,
     municipality: MunicipalityRef,
@@ -447,11 +526,7 @@ def _select_stage2_street(
     best_sug: dict[str, Any] | None = None
     best_key: tuple[int, float] = (0, 0.0)
 
-    for sug in suggestions:
-        text = str(sug.get("text", "")).strip()
-        if not text or not sug.get("magicKey"):
-            continue
-
+    for sug, text in _iter_valid_suggestions(suggestions):
         # Guard against cross-municipality drift if sigla is present
         sug_sigla = _extract_sigla_from_text(text)
         if sug_sigla is not None and not _sigla_matches_municipality(
@@ -532,7 +607,7 @@ def _match_delimiter_bounded_prefix(text: str, prefix: str) -> str | None:
 
 
 def _select_stage3_civic(
-    suggestions: list[dict[str, Any]],
+    suggestions: list[Any],
     civic_key: CivicKey,
     stage2_text: str,
     expected_street: str,
@@ -544,11 +619,7 @@ def _select_stage3_civic(
     if alt_stage2_text and alt_stage2_text != stage2_text:
         prefixes.append(alt_stage2_text)
 
-    for sug in suggestions:
-        text = str(sug.get("text", "")).strip()
-        if not text or not sug.get("magicKey"):
-            continue
-
+    for sug, text in _iter_valid_suggestions(suggestions):
         # Guard against cross-municipality drift if sigla is present
         sug_sigla = _extract_sigla_from_text(text)
         if sug_sigla is not None and not _sigla_matches_municipality(
@@ -602,47 +673,53 @@ def _address_contains_municipality_segment(
     )
 
 
+def _first_attr_clean(attrs: dict[str, Any], keys: tuple[str, ...]) -> str | None:
+    for key in keys:
+        cleaned = _clean_place_name(attrs.get(key))
+        if cleaned is not None:
+            return cleaned
+    return None
+
+
+def _subregion_matches_municipality(
+    subregion_clean: str,
+    municipality: MunicipalityRef,
+) -> bool:
+    if len(subregion_clean) == 2 and subregion_clean.isalpha():
+        return _sigla_matches_municipality(
+            subregion_clean,
+            municipality,
+            allow_sardegna_fallback=True,
+        )
+    sub_variants = bilingual_name_variants(subregion_clean)
+    prov_variants = bilingual_name_variants(municipality.provincia)
+    if sub_variants & prov_variants:
+        return True
+    return normalize_text(municipality.regione) == "sardegna" and bool(
+        sub_variants & SARDEGNA_PROVINCE_NAMES
+    )
+
+
 def _candidate_matches_municipality(
     candidate: dict[str, Any],
     municipality: MunicipalityRef,
 ) -> bool:
-    attrs = candidate.get("attributes") or {}
+    raw_attrs = candidate.get("attributes")
+    attrs: dict[str, Any] = raw_attrs if isinstance(raw_attrs, dict) else {}
 
     # Check explicit city attribute if provided (supports bilingual e.g. Bolzano/Bozen)
-    city_attr_clean: str | None = None
-    for key in ("City", "Comune", "COMUNE", "comune", "PlaceName"):
-        cleaned = _clean_dash(attrs.get(key))
-        if cleaned is not None:
-            city_attr_clean = cleaned
-            break
+    city_attr_clean = _first_attr_clean(attrs, ("City", "Comune", "COMUNE", "comune", "PlaceName"))
     if city_attr_clean is not None and not _names_match_bilingual(
         city_attr_clean, municipality.comune
     ):
         return False
 
     # Check province/sigla attribute if provided
-    subregion_clean: str | None = None
-    for key in ("Subregion", "Provincia", "PROVINCIA", "Sigla"):
-        cleaned = _clean_dash(attrs.get(key))
-        if cleaned is not None:
-            subregion_clean = cleaned
-            break
-    if subregion_clean is not None:
-        if len(subregion_clean) == 2 and subregion_clean.isalpha():
-            if not _sigla_matches_municipality(
-                subregion_clean,
-                municipality,
-                allow_sardegna_fallback=True,
-            ):
-                return False
-        else:
-            sub_variants = bilingual_name_variants(subregion_clean)
-            prov_variants = bilingual_name_variants(municipality.provincia)
-            is_sardegna_prov = normalize_text(municipality.regione) == "sardegna" and bool(
-                sub_variants & SARDEGNA_PROVINCE_NAMES
-            )
-            if not (sub_variants & prov_variants) and not is_sardegna_prov:
-                return False
+    subregion_clean = _first_attr_clean(attrs, ("Subregion", "Provincia", "PROVINCIA", "Sigla"))
+    if subregion_clean is not None and not _subregion_matches_municipality(
+        subregion_clean, municipality
+    ):
+        return False
 
     # Cross-check address string if present (strip ArcGIS '<br>...' HTML metadata suffix)
     address_str = _strip_html_suffix(str(candidate.get("address") or attrs.get("Match_addr") or ""))
@@ -669,8 +746,9 @@ def _candidate_matches_street_and_civic(
     civic_key: CivicKey,
     municipality: MunicipalityRef,
 ) -> bool:
-    """Verify Stage 4 candidate street AND civic number consistency."""
-    attrs = candidate.get("attributes") or {}
+    """Verify Stage 4 candidate has BOTH a matching street AND an exact civic number."""
+    raw_attrs = candidate.get("attributes")
+    attrs: dict[str, Any] = raw_attrs if isinstance(raw_attrs, dict) else {}
     address_str = _strip_html_suffix(str(candidate.get("address") or attrs.get("Match_addr") or ""))
 
     cand_street = ""
@@ -696,15 +774,17 @@ def _candidate_matches_street_and_civic(
         if raw_num is not None and str(raw_num).strip():
             cand_civic = _try_normalize_civico(str(raw_num).strip())
 
-    if cand_street:
-        score = max(
-            street_match_score(expected_street, cand_street),
-            street_match_score(stage2_street, cand_street),
-        )
-        if score < 0.75:
-            return False
+    if not cand_street or cand_civic is None:
+        return False
 
-    return not (cand_civic is not None and cand_civic != civic_key)
+    score = max(
+        street_match_score(expected_street, cand_street),
+        street_match_score(stage2_street, cand_street),
+    )
+    if score < 0.75:
+        return False
+
+    return cand_civic == civic_key
 
 
 _AGCOM_REQUIRED_COLUMNS: frozenset[str] = frozenset({"pro com", "copertura ftth desi"})
@@ -723,6 +803,20 @@ def _raise_if_arcgis_error(payload: Any, context: str) -> dict[str, Any]:
     return payload
 
 
+def _resolve_header_alias(
+    norm_to_raw: dict[str, str],
+    aliases: tuple[str, ...],
+    fallback_predicate: Callable[[str], bool],
+) -> str | None:
+    for alias in aliases:
+        if alias in norm_to_raw:
+            return norm_to_raw[alias]
+    for norm_k, raw_k in norm_to_raw.items():
+        if fallback_predicate(norm_k):
+            return raw_k
+    return None
+
+
 def _map_agcom_csv_headers(fieldnames: Sequence[str]) -> dict[str, str]:
     """Pre-compute logical column -> raw CSV header mapping once per CSV file."""
     norm_to_raw = normalize_csv_headers(fieldnames)
@@ -731,7 +825,6 @@ def _map_agcom_csv_headers(fieldnames: Sequence[str]) -> dict[str, str]:
     if missing:
         raise ValueError(f"AGCOM municipal CSV missing required columns: {missing}")
 
-    col_map: dict[str, str] = {}
     direct_keys = {
         "pro_com": "pro com",
         "ftth_coverage_desi_pct": "copertura ftth desi",
@@ -744,42 +837,38 @@ def _map_agcom_csv_headers(fieldnames: Sequence[str]) -> dict[str, str]:
         "ftth_households_20m": "famiglie raggiunte ftth 20 m calcolato",
         "fttc_grid_20m_cells": "celle 20m x 20m raggiunte fttc",
     }
-    for logical, norm_key in direct_keys.items():
-        if norm_key in norm_to_raw:
-            col_map[logical] = norm_to_raw[norm_key]
+    col_map = {
+        logical: norm_to_raw[norm_key]
+        for logical, norm_key in direct_keys.items()
+        if norm_key in norm_to_raw
+    }
 
     # Postal address columns: support both short headers and live '(se fornito/disponibile)' forms
-    postal_aliases = (
-        "indirizzi postali distinti",
-        "indirizzi postali distinti se fornito disponibile",
-        "indirizzi postali distinti se forniti disponibili",
+    postal_col = _resolve_header_alias(
+        norm_to_raw,
+        (
+            "indirizzi postali distinti",
+            "indirizzi postali distinti se fornito disponibile",
+            "indirizzi postali distinti se forniti disponibili",
+        ),
+        lambda k: k.startswith("indirizzi postali distinti") and "ftth" not in k,
     )
-    for alias in postal_aliases:
-        if alias in norm_to_raw:
-            col_map["postal_addresses"] = norm_to_raw[alias]
-            break
-    if "postal_addresses" not in col_map:
-        for norm_k, raw_k in norm_to_raw.items():
-            if norm_k.startswith("indirizzi postali distinti") and "ftth" not in norm_k:
-                col_map["postal_addresses"] = raw_k
-                break
+    if postal_col is not None:
+        col_map["postal_addresses"] = postal_col
 
-    ftth_postal_aliases = (
-        "indirizzi postali distinti ftth",
-        "indirizzi postali distinti se forniti disponibili ftth",
-        "indirizzi postali distinti se fornito disponibile ftth",
-        "indirizzi postali distinti ftth se forniti disponibili",
-        "indirizzi postali distinti ftth se fornito disponibile",
+    ftth_postal_col = _resolve_header_alias(
+        norm_to_raw,
+        (
+            "indirizzi postali distinti ftth",
+            "indirizzi postali distinti se forniti disponibili ftth",
+            "indirizzi postali distinti se fornito disponibile ftth",
+            "indirizzi postali distinti ftth se forniti disponibili",
+            "indirizzi postali distinti ftth se fornito disponibile",
+        ),
+        lambda k: k.startswith("indirizzi postali distinti") and "ftth" in k,
     )
-    for alias in ftth_postal_aliases:
-        if alias in norm_to_raw:
-            col_map["ftth_postal_addresses"] = norm_to_raw[alias]
-            break
-    if "ftth_postal_addresses" not in col_map:
-        for norm_k, raw_k in norm_to_raw.items():
-            if norm_k.startswith("indirizzi postali distinti") and "ftth" in norm_k:
-                col_map["ftth_postal_addresses"] = raw_k
-                break
+    if ftth_postal_col is not None:
+        col_map["ftth_postal_addresses"] = ftth_postal_col
 
     return col_map
 
@@ -850,6 +939,20 @@ def _parse_agcom_municipal_csv(data: bytes) -> dict[str, dict[str, Any]]:
     return rows_by_istat
 
 
+_AgcomMunicipalBundle = tuple[dict[str, dict[str, Any]], dict[str, Any]]
+
+
+def _visura_error(message: str) -> CivicSourceResult:
+    return CivicSourceResult(
+        source="agcom_visura_20m",
+        source_kind="institutional_grid_20m",
+        status="error",
+        ftth_status="unknown",
+        best_technology="UNKNOWN",
+        error=message,
+    )
+
+
 class AgcomClient:
     """Client for AGCOM municipal FTTH CSV and Visura 20m civic coverage."""
 
@@ -864,11 +967,12 @@ class AgcomClient:
         self._civic_cache: TTLLRUCache[Any, CivicSourceResult] = (
             civic_cache if civic_cache is not None else TTLLRUCache(maxsize=256, ttl_seconds=900.0)
         )
-        self._csv_digest: bytes | None = None
-        self._loaded_mtime_size: tuple[float, int] | None = None
-        self._loaded_expires_at: float = 0.0
-        self._municipal_index: dict[str, dict[str, Any]] = {}
-        self._municipal_meta: dict[str, Any] = {}
+        self._municipal_loader: CachedDatasetLoader[_AgcomMunicipalBundle] = CachedDatasetLoader(
+            cache=cache,
+            key=AGCOM_CSV_CACHE_KEY,
+            ttl_seconds=AGCOM_CSV_TTL_SECONDS,
+            parser=self._parse_municipal_bundle,
+        )
 
     async def _discover_latest_reportistica(self) -> tuple[str, str, str]:
         """Discover the latest Reportistica AAMMGG Comuni CSV item via paginated ArcGIS search."""
@@ -896,9 +1000,10 @@ class AgcomClient:
                 json.loads(raw.decode("utf-8")),
                 "ArcGIS search",
             )
-            results = payload.get("results") or []
+            raw_results = payload.get("results")
+            results = raw_results if isinstance(raw_results, list) else []
             for item in results:
-                if item.get("type") != "CSV":
+                if not isinstance(item, dict) or item.get("type") != "CSV":
                     continue
                 title = str(item.get("title") or "").strip()
                 match = REPORTISTICA_TITLE_RE.fullmatch(title)
@@ -906,13 +1011,18 @@ class AgcomClient:
                     continue
                 aammgg = match.group(1)
                 item_id = str(item.get("id") or "").strip()
-                if item_id and aammgg > best_aammgg:
+                if item_id and _SAFE_GRID_ID_RE.fullmatch(item_id) and aammgg > best_aammgg:
                     best_aammgg = aammgg
                     best_item_id = item_id
                     best_title = title
 
             next_start = payload.get("nextStart")
-            if not results or not isinstance(next_start, int) or next_start <= 0:
+            if (
+                not results
+                or isinstance(next_start, bool)
+                or not isinstance(next_start, int)
+                or next_start <= start
+            ):
                 break
             start = next_start
 
@@ -921,25 +1031,22 @@ class AgcomClient:
 
         return best_item_id, best_title, _aammgg_to_iso_date(best_aammgg)
 
-    async def _fetch_latest_municipal_csv(
-        self,
-    ) -> tuple[bytes, dict[str, dict[str, Any]], dict[str, Any]]:
+    async def _fetch_latest_municipal_csv(self) -> bytes:
         item_id, title, data_date = await self._discover_latest_reportistica()
+        if not _SAFE_GRID_ID_RE.fullmatch(item_id):
+            raise ValueError(f"Invalid AGCOM ArcGIS item_id: {item_id!r}")
         csv_bytes = await fetch_bytes_limited(
             self._client,
             "GET",
             AGCOM_ARCGIS_ITEM_DATA_URL.format(item_id=item_id),
             max_bytes=MAX_HTTP_BYTES,
         )
-        # Validate and parse CSV once in a worker thread before bundling metadata atomically
-        parsed_index = await asyncio.to_thread(_parse_agcom_municipal_csv, csv_bytes)
         meta: dict[str, Any] = {
             "item_id": item_id,
             "title": title,
             "data_date": data_date,
         }
-        bundled = _pack_agcom_csv_bundle(csv_bytes, meta)
-        return bundled, parsed_index, meta
+        return _pack_agcom_csv_bundle(csv_bytes, meta)
 
     def _read_cached_meta(self) -> dict[str, Any]:
         cached = self._cache.get(AGCOM_META_CACHE_KEY, AGCOM_CSV_TTL_SECONDS)
@@ -951,57 +1058,23 @@ class AgcomClient:
         except (UnicodeDecodeError, json.JSONDecodeError):
             return {}
 
-    async def _ensure_municipal_loaded(self) -> list[str]:
-        if self._municipal_index and time.monotonic() < self._loaded_expires_at:
-            current_stat = await asyncio.to_thread(
-                self._cache.get_mtime_and_size, AGCOM_CSV_CACHE_KEY
-            )
-            if current_stat == self._loaded_mtime_size:
-                return []
+    def _parse_municipal_bundle(self, raw_blob: bytes) -> _AgcomMunicipalBundle:
+        """Atomically unpack/parse CSV index and metadata (resolving legacy sidecar meta)."""
+        bundled_meta, csv_bytes = _unpack_agcom_csv_bundle(raw_blob)
+        parsed_index = _parse_agcom_municipal_csv(csv_bytes)
+        meta = bundled_meta if bundled_meta is not None else self._read_cached_meta()
+        return parsed_index, meta
 
-        fetched: list[tuple[bytes, dict[str, dict[str, Any]], dict[str, Any]]] = []
-
-        async def _fetch_and_capture() -> bytes:
-            bundled, parsed_index, meta = await self._fetch_latest_municipal_csv()
-            fetched.append((bundled, parsed_index, meta))
-            return bundled
-
-        raw_blob, is_stale, stale_age = await self._cache.get_or_fetch(
-            AGCOM_CSV_CACHE_KEY,
-            AGCOM_CSV_TTL_SECONDS,
-            _fetch_and_capture,
+    async def _load_municipal_bundle(self) -> tuple[_AgcomMunicipalBundle, list[str]]:
+        bundle, is_stale, stale_age = await self._municipal_loader.load(
+            self._fetch_latest_municipal_csv
         )
-        digest = hashlib.sha256(raw_blob).digest()
-        if self._csv_digest != digest:
-            if fetched and fetched[0][0] is raw_blob:
-                self._municipal_index = fetched[0][1]
-                self._municipal_meta = fetched[0][2]
-            else:
-                bundled_meta, csv_bytes = _unpack_agcom_csv_bundle(raw_blob)
-                self._municipal_index = await asyncio.to_thread(
-                    _parse_agcom_municipal_csv, csv_bytes
-                )
-                if bundled_meta is not None:
-                    self._municipal_meta = bundled_meta
-                else:
-                    self._municipal_meta = await asyncio.to_thread(self._read_cached_meta)
-            self._csv_digest = digest
-
-        if not is_stale:
-            stat = await asyncio.to_thread(self._cache.get_mtime_and_size, AGCOM_CSV_CACHE_KEY)
-            self._loaded_mtime_size = stat
-            if stat is not None:
-                remaining = max(0.0, AGCOM_CSV_TTL_SECONDS - max(0.0, time.time() - stat[0]))
-                self._loaded_expires_at = time.monotonic() + remaining
-            else:
-                self._loaded_expires_at = time.monotonic() + AGCOM_CSV_TTL_SECONDS
-        else:
-            self._loaded_expires_at = 0.0
-            self._loaded_mtime_size = None
-
-        if is_stale:
-            return [f"AGCOM municipal dataset served from stale cache (age: {int(stale_age)}s)."]
-        return []
+        caveats = (
+            [f"AGCOM municipal dataset served from stale cache (age: {int(stale_age)}s)."]
+            if is_stale
+            else []
+        )
+        return bundle, caveats
 
     async def get_municipality_stats(
         self,
@@ -1009,7 +1082,7 @@ class AgcomClient:
     ) -> AgcomMunicipalStats:
         """Return official AGCOM municipal FTTH coverage statistics."""
         try:
-            caveats = await self._ensure_municipal_loaded()
+            (index, meta), caveats = await self._load_municipal_bundle()
         except Exception as exc:
             logger.warning("AGCOM municipal fetch failed (%s)", type(exc).__name__)
             return AgcomMunicipalStats(
@@ -1017,8 +1090,7 @@ class AgcomClient:
                 error=f"{type(exc).__name__}: {exc}",
             )
 
-        meta = self._municipal_meta
-        record = self._municipal_index.get(municipality.codice_istat)
+        record = index.get(municipality.codice_istat)
         if record is None:
             caveats.append(
                 f"Municipality '{municipality.comune}' ({municipality.codice_istat}) "
@@ -1197,24 +1269,31 @@ class AgcomClient:
         s3_text: str,
         s3_key: str,
         stage2_street: str,
-    ) -> dict[str, Any] | CivicSourceResult:
+    ) -> tuple[dict[str, Any], int | None] | CivicSourceResult:
         cand_payload = await self._post_geocode_json(
             AGCOM_FIND_CANDIDATES_URL,
             {
                 "SingleLine": s3_text,
                 "magicKey": s3_key,
                 "outFields": "*",
+                "outSR": "4326",
                 "f": "json",
             },
         )
-        candidates = cand_payload.get("candidates") or []
+        raw_candidates = cand_payload.get("candidates")
+        candidates = raw_candidates if isinstance(raw_candidates, list) else []
         if not candidates:
             return self._visura_not_found(
                 "AGCOM Visura findAddressCandidates returned no candidates."
             )
 
+        payload_wkid = _extract_wkid(cand_payload.get("spatialReference"))
         saw_city_mismatch = False
+        best_cand: dict[str, Any] | None = None
+        best_score = float("-inf")
         for cand in candidates:
+            if not isinstance(cand, dict):
+                continue
             if not _candidate_matches_municipality(cand, municipality):
                 saw_city_mismatch = True
                 continue
@@ -1226,7 +1305,20 @@ class AgcomClient:
                 municipality,
             ):
                 continue
-            return cand
+            raw_score = cand.get("score")
+            cand_score = (
+                float(raw_score)
+                if isinstance(raw_score, (int, float))
+                and not isinstance(raw_score, bool)
+                and math.isfinite(float(raw_score))
+                else 0.0
+            )
+            if best_cand is None or cand_score > best_score:
+                best_cand = cand
+                best_score = cand_score
+
+        if best_cand is not None:
+            return best_cand, payload_wkid
 
         caveat = (
             "Rejected AGCOM Visura candidate due to cross-city municipality mismatch."
@@ -1248,11 +1340,19 @@ class AgcomClient:
             "grid20 query",
         )
         features = grid_payload.get("features") or []
-        return features if isinstance(features, list) else []
+        return [f for f in features if isinstance(f, dict)] if isinstance(features, list) else []
 
     @staticmethod
-    def _build_point_grid20_params(loc_x: float, loc_y: float) -> dict[str, str]:
-        in_sr = "3857" if (abs(loc_x) > 180.0 or abs(loc_y) > 90.0) else "4326"
+    def _build_point_grid20_params(
+        loc_x: float,
+        loc_y: float,
+        *,
+        wkid: int | None = None,
+    ) -> dict[str, str]:
+        if wkid is not None:
+            in_sr = str(wkid)
+        else:
+            in_sr = "3857" if (abs(loc_x) > 180.0 or abs(loc_y) > 90.0) else "4326"
         return {
             "outFields": "*",
             "returnGeometry": "false",
@@ -1269,6 +1369,7 @@ class AgcomClient:
         grid_id: str | None,
         loc_x: float | None,
         loc_y: float | None,
+        loc_wkid: int | None = None,
     ) -> CivicSourceResult:
         has_valid_loc = (
             loc_x is not None and loc_y is not None and not (loc_x == 0.0 and loc_y == 0.0)
@@ -1292,7 +1393,7 @@ class AgcomClient:
         # Retry once with spatial point query when grid_id is absent or returned no feature
         if not features and has_valid_loc and loc_x is not None and loc_y is not None:
             features = await self._execute_grid20_query(
-                self._build_point_grid20_params(loc_x, loc_y)
+                self._build_point_grid20_params(loc_x, loc_y, wkid=loc_wkid)
             )
 
         if not features:
@@ -1301,8 +1402,15 @@ class AgcomClient:
                 grid_20m_id=grid_id,
             )
 
-        attrs = features[0].get("attributes") or {}
-        return self._build_civic_result(attrs, fallback_grid_id=grid_id, loc_x=loc_x, loc_y=loc_y)
+        raw_attrs = features[0].get("attributes")
+        attrs: dict[str, Any] = raw_attrs if isinstance(raw_attrs, dict) else {}
+        return self._build_civic_result(
+            attrs,
+            fallback_grid_id=grid_id,
+            loc_x=loc_x,
+            loc_y=loc_y,
+            loc_wkid=loc_wkid,
+        )
 
     async def _check_address_uncached(
         self,
@@ -1327,13 +1435,15 @@ class AgcomClient:
             return s3_res
         s3_text, s3_key = s3_res
 
-        cand_res = await self._resolve_stage4(
+        cand_out = await self._resolve_stage4(
             municipality, street, civic_key, s3_text, s3_key, stage2_street
         )
-        if isinstance(cand_res, CivicSourceResult):
-            return cand_res
+        if isinstance(cand_out, CivicSourceResult):
+            return cand_out
+        cand_res, payload_wkid = cand_out
 
-        cand_attrs = cand_res.get("attributes") or {}
+        raw_cand_attrs = cand_res.get("attributes")
+        cand_attrs: dict[str, Any] = raw_cand_attrs if isinstance(raw_cand_attrs, dict) else {}
         agcom_ids = cand_attrs.get("AgcomIds")
         nested_grid_id = agcom_ids.get("gridid_20m") if isinstance(agcom_ids, dict) else None
         raw_grid_id = _clean_dash(
@@ -1347,10 +1457,41 @@ class AgcomClient:
             else None
         )
 
-        location = cand_res.get("location") or {}
+        raw_location = cand_res.get("location")
+        location: dict[str, Any] = raw_location if isinstance(raw_location, dict) else {}
         loc_x = _parse_optional_float(location.get("x"))
         loc_y = _parse_optional_float(location.get("y"))
-        return await self._query_grid20(grid_id=grid_id, loc_x=loc_x, loc_y=loc_y)
+        loc_wkid = _extract_wkid(location.get("spatialReference")) or payload_wkid
+        return await self._query_grid20(
+            grid_id=grid_id,
+            loc_x=loc_x,
+            loc_y=loc_y,
+            loc_wkid=loc_wkid,
+        )
+
+    @staticmethod
+    def _resolve_coordinates(
+        attrs: dict[str, Any],
+        *,
+        loc_x: float | None,
+        loc_y: float | None,
+        loc_wkid: int | None,
+    ) -> Coordinates | None:
+        lat = _parse_optional_float(attrs.get("lat"))
+        lon = _parse_optional_float(attrs.get("lon"))
+        if _is_valid_wgs84(lat, lon) and lat is not None and lon is not None:
+            return Coordinates(lat=lat, lon=lon)
+        if loc_x is None or loc_y is None:
+            return None
+        if loc_wkid in _WEB_MERCATOR_WKIDS:
+            converted = _web_mercator_to_wgs84(loc_x, loc_y)
+            return Coordinates(lat=converted[0], lon=converted[1]) if converted else None
+        if (loc_wkid is None or loc_wkid == 4326) and _is_valid_wgs84(loc_y, loc_x):
+            return Coordinates(lat=loc_y, lon=loc_x)
+        if loc_wkid is None and (abs(loc_x) > 180.0 or abs(loc_y) > 90.0):
+            converted = _web_mercator_to_wgs84(loc_x, loc_y)
+            return Coordinates(lat=converted[0], lon=converted[1]) if converted else None
+        return None
 
     def _build_civic_result(
         self,
@@ -1359,9 +1500,10 @@ class AgcomClient:
         fallback_grid_id: str | None,
         loc_x: float | None,
         loc_y: float | None,
+        loc_wkid: int | None = None,
     ) -> CivicSourceResult:
-        ftth_best = _clean_dash(attrs.get("ftth_best"))
-        fttc_best = _clean_dash(attrs.get("fttc_best"))
+        ftth_best = _clean_tech_best(attrs.get("ftth_best"))
+        fttc_best = _clean_tech_best(attrs.get("fttc_best"))
         ftth_wholesalers = _parse_wholesalers(_clean_dash(attrs.get("infrastruttura_ftthb_all")))
         vdsl_wholesalers = _parse_wholesalers(_clean_dash(attrs.get("infrastruttura_vdsl_all")))
         fwa_count = _parse_italian_int(attrs.get("n_infrastrutture_totali_fwa")) or 0
@@ -1421,15 +1563,11 @@ class AgcomClient:
             active_wholesalers = []
             max_download_mbps = None
 
-        lat = _parse_optional_float(attrs.get("lat"))
-        lon = _parse_optional_float(attrs.get("lon"))
-        if not _is_valid_wgs84(lat, lon):
-            if _is_valid_wgs84(loc_y, loc_x):
-                lat, lon = loc_y, loc_x
-            else:
-                lat, lon = None, None
-        coordinates = (
-            Coordinates(lat=lat, lon=lon) if (lat is not None and lon is not None) else None
+        coordinates = self._resolve_coordinates(
+            attrs,
+            loc_x=loc_x,
+            loc_y=loc_y,
+            loc_wkid=loc_wkid,
         )
 
         grid_20m_id = _clean_dash(attrs.get("key_str_grid_20")) or fallback_grid_id
@@ -1487,16 +1625,19 @@ class AgcomClient:
                 self._check_address_uncached(municipality, street, civic_key),
                 timeout=AGCOM_CIVIC_TIMEOUT,
             )
+        except (TimeoutError, asyncio.TimeoutError):
+            logger.warning("AGCOM Visura lookup timed out after %.1fs", AGCOM_CIVIC_TIMEOUT)
+            return _visura_error(f"AGCOM Visura lookup timed out after {AGCOM_CIVIC_TIMEOUT:.1f}s")
+        except httpx.HTTPStatusError as exc:
+            status_code = exc.response.status_code
+            logger.warning("AGCOM Visura HTTP error %d", status_code)
+            return _visura_error(f"AGCOM Visura HTTP error {status_code}")
+        except httpx.TimeoutException as exc:
+            logger.warning("AGCOM Visura request timed out (%s)", type(exc).__name__)
+            return _visura_error(f"AGCOM Visura request timed out ({type(exc).__name__})")
         except Exception as exc:
             logger.warning("AGCOM Visura lookup failed (%s)", type(exc).__name__)
-            return CivicSourceResult(
-                source="agcom_visura_20m",
-                source_kind="institutional_grid_20m",
-                status="error",
-                ftth_status="unknown",
-                best_technology="UNKNOWN",
-                error=f"{type(exc).__name__}: {exc}",
-            )
+            return _visura_error(f"AGCOM Visura lookup failed: {type(exc).__name__}: {exc}")
 
         self._civic_cache.set_if_cacheable(cache_key, result)
         return result

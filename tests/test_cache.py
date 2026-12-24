@@ -9,7 +9,12 @@ from pathlib import Path
 
 import pytest
 
-from fibra_italia_mcp.cache import DiskCache, TTLLRUCache
+from fibra_italia_mcp.cache import (
+    CachedDatasetLoader,
+    DiskCache,
+    TTLLRUCache,
+    resolve_default_cache_dir,
+)
 from fibra_italia_mcp.models import CivicSourceResult
 
 
@@ -447,6 +452,97 @@ class TestDiskCache:
         assert result == (b"fresh-payload", False, 0.0)
         assert any("read-only filesystem" in rec.message for rec in caplog.records)
 
+    def test_r4a6_put_rejects_empty_payload_and_get_treats_zero_byte_as_miss(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """R4A-6: DiskCache refuses empty payloads and treats 0-byte files as cache misses."""
+        cache = DiskCache(cache_dir=tmp_path)
+        with pytest.raises(ValueError, match="Refusing to cache empty payload"):
+            cache.put("empty.bin", b"")
+        assert not (tmp_path / "empty.bin").exists()
+
+        zero_file = tmp_path / "corrupt.bin"
+        zero_file.write_bytes(b"")
+        with caplog.at_level("WARNING"):
+            assert cache.get("corrupt.bin", 60.0) is None
+        assert cache.get_mtime_and_size("corrupt.bin") is None
+        assert any("empty" in rec.message.lower() for rec in caplog.records)
+
+    async def test_r4a6_get_or_fetch_refetches_over_zero_byte_and_rejects_empty_fetch(
+        self, tmp_path: Path
+    ) -> None:
+        """R4A-6: 0-byte file never poisons get_or_fetch; empty fetch falls back to stale/raises."""
+        cache = DiskCache(cache_dir=tmp_path)
+        (tmp_path / "corrupt.bin").write_bytes(b"")
+
+        async def good_fetcher() -> bytes:
+            return b"recovered-bytes"
+
+        assert await cache.get_or_fetch("corrupt.bin", 60.0, good_fetcher) == (
+            b"recovered-bytes",
+            False,
+            0.0,
+        )
+
+        # Backdate valid file and return empty bytes -> must serve stale fallback
+        old_time = time.time() - 300.0
+        os.utime(tmp_path / "corrupt.bin", (old_time, old_time))
+
+        async def empty_fetcher() -> bytes:
+            return b""
+
+        data, is_stale, stale_age = await cache.get_or_fetch("corrupt.bin", 60.0, empty_fetcher)
+        assert data == b"recovered-bytes"
+        assert is_stale is True
+        assert stale_age >= 290.0
+
+        # Empty fetch without any stale cache raises ValueError
+        with pytest.raises(ValueError, match="empty payload"):
+            await cache.get_or_fetch("brand_new.bin", 60.0, empty_fetcher)
+
+    def test_r4a7_rejects_symlinks_without_clobber_or_read(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """R4A-7: reject sibling, external, and dangling symlinks on put/get/stat."""
+        cache_dir = tmp_path / "cache"
+        cache_dir.mkdir()
+        outside_dir = tmp_path / "outside"
+        outside_dir.mkdir()
+
+        cache = DiskCache(cache_dir=cache_dir)
+        sibling = cache.put("victim.bin", b"precious-sibling")
+        outside = outside_dir / "secret.txt"
+        outside.write_bytes(b"top-secret")
+
+        sibling_link = cache_dir / "sib_link.bin"
+        sibling_link.symlink_to(sibling)
+        outside_link = cache_dir / "ext_link.bin"
+        outside_link.symlink_to(outside)
+        dangling_link = cache_dir / "dangling.bin"
+        dangling_link.symlink_to(outside_dir / "missing.txt")
+
+        for key in ("sib_link.bin", "ext_link.bin", "dangling.bin"):
+            with pytest.raises(ValueError, match="symlink"):
+                cache.put(key, b"overwrite-attempt")
+            with caplog.at_level("WARNING"):
+                assert cache.get(key, 60.0) is None
+            assert cache.get_mtime_and_size(key) is None
+
+        assert sibling.read_bytes() == b"precious-sibling"
+        assert outside.read_bytes() == b"top-secret"
+        assert any("cache miss" in rec.message.lower() for rec in caplog.records)
+
+    @pytest.mark.parametrize("blank_dir", ["", "   ", "\t\n"])
+    def test_r4a8_blank_string_cache_dir_falls_back_to_default(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, blank_dir: str
+    ) -> None:
+        """R4A-8: DiskCache('') / DiskCache('   ') never binds Path('.') or chmods CWD."""
+        custom_default = tmp_path / "default-cache"
+        monkeypatch.setenv("FIBRA_ITALIA_CACHE_DIR", str(custom_default))
+        cache = DiskCache(cache_dir=blank_dir)
+        assert cache.cache_dir == resolve_default_cache_dir() == custom_default
+        assert cache.cache_dir != Path(".")
+
 
 @dataclass
 class _DummyResult:
@@ -515,8 +611,11 @@ class TestTTLLRUCache:
         assert cache.get("err_map") is None
         assert cache.get("empty_map") is None
 
-    @pytest.mark.parametrize("bad_ttl", [0.0, -5.0])
-    def test_set_rejects_non_positive_ttl(self, bad_ttl: float) -> None:
+    @pytest.mark.parametrize("bad_ttl", [0.0, -5.0, float("nan"), float("inf"), float("-inf")])
+    def test_set_rejects_non_positive_or_non_finite_ttl(self, bad_ttl: float) -> None:
+        with pytest.raises(ValueError, match="ttl_seconds must be > 0"):
+            TTLLRUCache(maxsize=4, ttl_seconds=bad_ttl)
+
         cache: TTLLRUCache[str, int] = TTLLRUCache(maxsize=4, ttl_seconds=60.0)
         with pytest.raises(ValueError, match="ttl_seconds must be > 0"):
             cache.set("k", 1, ttl_seconds=bad_ttl)
@@ -591,3 +690,218 @@ class TestTTLLRUCache:
         assert 123 not in cache
         now = 65.0
         assert "k" not in cache
+
+
+class TestCachedDatasetLoader:
+    async def test_warm_hit_skips_disk_read_and_parse(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """R4B-8: warm path validates mtime/size only without reading disk or re-parsing."""
+        cache = DiskCache(cache_dir=tmp_path)
+        parse_calls = 0
+        fetch_calls = 0
+
+        def parser(raw: bytes) -> dict[str, str]:
+            nonlocal parse_calls
+            parse_calls += 1
+            return {"text": raw.decode("utf-8")}
+
+        async def fetcher() -> bytes:
+            nonlocal fetch_calls
+            fetch_calls += 1
+            return b"hello-dataset"
+
+        loader: CachedDatasetLoader[dict[str, str]] = CachedDatasetLoader(
+            cache, "dataset.bin", 60.0, parser
+        )
+        val1, stale1, age1 = await loader.load(fetcher)
+        assert val1 == {"text": "hello-dataset"}
+        assert stale1 is False
+        assert age1 == 0.0
+        assert fetch_calls == 1
+        assert parse_calls == 1
+
+        # Fail if DiskCache.get is called on warm path
+        def fail_get(*_args: object, **_kwargs: object) -> object:
+            raise AssertionError("Warm path must not call DiskCache.get")
+
+        monkeypatch.setattr(cache, "get", fail_get)
+        val2, stale2, age2 = await loader.load(fetcher)
+        assert val2 is val1
+        assert stale2 is False
+        assert age2 == 0.0
+        assert fetch_calls == 1
+        assert parse_calls == 1
+
+    async def test_coalesced_concurrent_cold_fetch_parses_only_once(self, tmp_path: Path) -> None:
+        """R4B-8: concurrent coalesced waiters reuse the single validated parse."""
+        cache = DiskCache(cache_dir=tmp_path)
+        fetch_calls = 0
+        parse_calls = 0
+        started = asyncio.Event()
+        release = asyncio.Event()
+
+        def parser(raw: bytes) -> list[str]:
+            nonlocal parse_calls
+            parse_calls += 1
+            return raw.decode("utf-8").splitlines()
+
+        async def slow_fetcher() -> bytes:
+            nonlocal fetch_calls
+            fetch_calls += 1
+            started.set()
+            await release.wait()
+            return b"row1\nrow2\n"
+
+        loader: CachedDatasetLoader[list[str]] = CachedDatasetLoader(
+            cache, "coalesced.csv", 60.0, parser
+        )
+        tasks = [asyncio.create_task(loader.load(slow_fetcher)) for _ in range(6)]
+        await started.wait()
+        await _wait_for_waiters(cache, "coalesced.csv", 6)
+        release.set()
+
+        results = await asyncio.gather(*tasks)
+        assert fetch_calls == 1
+        assert parse_calls == 1
+        first_obj = results[0][0]
+        assert first_obj == ["row1", "row2"]
+        assert all(r[0] is first_obj and r[1] is False and r[2] == 0.0 for r in results)
+
+    async def test_coalesced_concurrent_cold_disk_hit_parses_only_once(
+        self, tmp_path: Path
+    ) -> None:
+        """R4B-8: concurrent waiters on a warm disk file coalesce into a single thread parse."""
+        cache = DiskCache(cache_dir=tmp_path)
+        cache.put("prepopulated.csv", b"a\nb\nc\n")
+        parse_calls = 0
+        fetch_calls = 0
+
+        def slow_parser(raw: bytes) -> list[str]:
+            nonlocal parse_calls
+            time.sleep(0.03)
+            parse_calls += 1
+            return raw.decode("utf-8").splitlines()
+
+        async def unused_fetcher() -> bytes:
+            nonlocal fetch_calls
+            fetch_calls += 1
+            return b"should-not-run"
+
+        loader: CachedDatasetLoader[list[str]] = CachedDatasetLoader(
+            cache, "prepopulated.csv", 60.0, slow_parser
+        )
+        results = await asyncio.gather(*(loader.load(unused_fetcher) for _ in range(6)))
+        assert fetch_calls == 0
+        assert parse_calls == 1
+        assert all(r[0] == ["a", "b", "c"] and r[1] is False and r[2] == 0.0 for r in results)
+
+    async def test_stale_refresh_caches_by_digest_and_retries_upstream(
+        self, tmp_path: Path
+    ) -> None:
+        """R4B-8: stale fallback caches parsed T by digest and keeps expires_at=0 for retries."""
+        cache = DiskCache(cache_dir=tmp_path)
+        cache.put("stale.csv", b"old-data")
+        old_time = time.time() - 300.0
+        os.utime(tmp_path / "stale.csv", (old_time, old_time))
+
+        parse_calls = 0
+        fetch_calls = 0
+        should_fail = True
+
+        def parser(raw: bytes) -> str:
+            nonlocal parse_calls
+            parse_calls += 1
+            return raw.decode("utf-8").upper()
+
+        async def flaky_fetcher() -> bytes:
+            nonlocal fetch_calls
+            fetch_calls += 1
+            if should_fail:
+                raise RuntimeError("upstream outage")
+            return b"fresh-data"
+
+        loader: CachedDatasetLoader[str] = CachedDatasetLoader(cache, "stale.csv", 60.0, parser)
+
+        val1, is_stale1, age1 = await loader.load(flaky_fetcher)
+        assert val1 == "OLD-DATA"
+        assert is_stale1 is True
+        assert age1 >= 290.0
+        assert fetch_calls == 1
+        assert parse_calls == 1
+
+        # Second call during outage retries upstream but reuses digest-cached parse
+        val2, is_stale2, age2 = await loader.load(flaky_fetcher)
+        assert val2 == "OLD-DATA"
+        assert is_stale2 is True
+        assert age2 >= 290.0
+        assert fetch_calls == 2
+        assert parse_calls == 1
+
+        # Recovery fetches fresh bytes and parses once
+        should_fail = False
+        val3, is_stale3, age3 = await loader.load(flaky_fetcher)
+        assert val3 == "FRESH-DATA"
+        assert is_stale3 is False
+        assert age3 == 0.0
+        assert fetch_calls == 3
+        assert parse_calls == 2
+
+    async def test_validator_rejection_preserves_stale_cache_and_external_overwrite_reloads(
+        self, tmp_path: Path
+    ) -> None:
+        """R4B-8: validator blocks corrupt upstream writes; external disk edits invalidate warm."""
+        cache = DiskCache(cache_dir=tmp_path)
+        cache.put("validated.bin", b"GOOD:v1")
+        old_time = time.time() - 300.0
+        os.utime(tmp_path / "validated.bin", (old_time, old_time))
+
+        def parser(raw: bytes) -> str:
+            return raw.decode("utf-8")
+
+        def validator(raw: bytes) -> str:
+            text = raw.decode("utf-8")
+            if not text.startswith("GOOD:"):
+                raise ValueError("corrupt payload")
+            return text
+
+        async def bad_fetcher() -> bytes:
+            return b"BAD:html-error-page"
+
+        loader: CachedDatasetLoader[str] = CachedDatasetLoader(
+            cache, "validated.bin", 60.0, parser, validator=validator
+        )
+        val, is_stale, _ = await loader.load(bad_fetcher)
+        assert val == "GOOD:v1"
+        assert is_stale is True
+        assert (tmp_path / "validated.bin").read_bytes() == b"GOOD:v1"
+
+        async def good_fetcher() -> bytes:
+            return b"GOOD:v2"
+
+        val2, is_stale2, _ = await loader.load(good_fetcher)
+        assert val2 == "GOOD:v2"
+        assert is_stale2 is False
+
+        # Externally overwrite disk file -> warm path detects mtime/size change and reloads
+        cache.put("validated.bin", b"GOOD:v3-longer")
+        val3, is_stale3, _ = await loader.load(good_fetcher)
+        assert val3 == "GOOD:v3-longer"
+        assert is_stale3 is False
+
+    def test_event_loop_isolation(self, tmp_path: Path) -> None:
+        """R4B-8: CachedDatasetLoader safely spans multiple asyncio.run() event loops."""
+        cache = DiskCache(cache_dir=tmp_path)
+        loader: CachedDatasetLoader[str] = CachedDatasetLoader(
+            cache, "multi_loop.bin", 0.0, lambda raw: raw.decode("utf-8")
+        )
+
+        async def _load_payload(payload: bytes) -> str:
+            async def fetcher() -> bytes:
+                return payload
+
+            value, _, _ = await loader.load(fetcher)
+            return value
+
+        assert asyncio.run(_load_payload(b"loop-a")) == "loop-a"
+        assert asyncio.run(_load_payload(b"loop-b")) == "loop-b"

@@ -72,6 +72,10 @@ _TECH_RANK: dict[str, int] = {
     "FWA": 1,
 }
 _XGSPON_10G_ADDON_CODE = "FIBER_ADDON_DOWNLOAD10G_UP2500"
+_MISSING_CATALOG_CAVEAT = (
+    "Aruba confirmed availability but returned no catalog details "
+    "(missing AddressData or PlanConfigurations)."
+)
 
 ClientFactory = Callable[..., AbstractAsyncContextManager[httpx.AsyncClient]]
 ArubaCacheKey = tuple[str, str, str, CivicKey]
@@ -717,7 +721,9 @@ class ArubaClient:
         client: httpx.AsyncClient,
         activation_data: Any,
     ) -> dict[str, Any]:
-        if not activation_data:
+        if not activation_data or (
+            isinstance(activation_data, str) and not activation_data.strip()
+        ):
             return {}
         catalog_raw = await fetch_bytes_limited(
             client,
@@ -806,6 +812,18 @@ class ArubaClient:
         catalog: dict[str, Any],
         egon_id: str | None,
     ) -> CivicSourceResult:
+        raw_address_data = availability.get("AddressData")
+        missing_address_data = not raw_address_data or (
+            isinstance(raw_address_data, str) and not raw_address_data.strip()
+        )
+        raw_plans = catalog.get("PlanConfigurations")
+        missing_plan_configs = not (
+            isinstance(raw_plans, list) and any(isinstance(p, dict) for p in raw_plans)
+        )
+        base_caveats: list[str] = (
+            [_MISSING_CATALOG_CAVEAT] if (missing_address_data or missing_plan_configs) else []
+        )
+
         parsed_plans = _parse_plan_configurations(availability, catalog)
         best = max(
             parsed_plans,
@@ -813,6 +831,8 @@ class ArubaClient:
                 p.tech_rank,
                 p.eff_down if p.eff_down is not None else -1.0,
                 p.eff_up if p.eff_up is not None else -1.0,
+                p.est_down or 0.0,
+                p.est_up or 0.0,
                 -p.index,
             ),
         )
@@ -826,7 +846,7 @@ class ArubaClient:
         raw_tech = best.raw_tech
 
         if raw_tech == "FTTH":
-            wholesalers, caveats = _resolve_ftth_wholesalers(matching_plans)
+            wholesalers, ftth_caveats = _resolve_ftth_wholesalers(matching_plans)
             max_down, max_up = _compute_effective_speeds(
                 raw_tech=raw_tech,
                 addon_codes=addon_codes,
@@ -845,7 +865,7 @@ class ArubaClient:
                 max_download_mbps=max_down,
                 max_upload_mbps=max_up,
                 egon_id=egon_id,
-                caveats=caveats,
+                caveats=[*base_caveats, *ftth_caveats],
                 details=details,
             )
 
@@ -862,7 +882,7 @@ class ArubaClient:
                 estimated_download_mbps=best.est_down,
                 estimated_upload_mbps=best.est_up,
                 egon_id=egon_id,
-                caveats=[],
+                caveats=list(base_caveats),
                 details=details,
             )
 
@@ -874,7 +894,10 @@ class ArubaClient:
             best_technology="UNKNOWN",
             wholesalers=[],
             egon_id=egon_id,
-            caveats=[f"Unrecognized commercial technology code: {raw_tech or 'empty'}."],
+            caveats=[
+                *base_caveats,
+                f"Unrecognized commercial technology code: {raw_tech or 'empty'}.",
+            ],
             details=details,
         )
 

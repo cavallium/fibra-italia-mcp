@@ -1246,3 +1246,177 @@ class TestServerRound3Regressions:
         tools = await mcp_managed.list_tools()
         for tool in tools:
             assert "4-to-6 digit ISTAT code" in (tool.description or "")
+
+
+class TestServerRound4Regressions:
+    @pytest.mark.parametrize(
+        ("comune", "indirizzo", "civico", "provincia"),
+        [
+            ("Milano\x00", "Via Torino", "2", None),
+            ("Milano", "Via Torino\r\nX-Injected: 1", "2", None),
+            ("Milano", "Via Torino", "2\x1b[31m", None),
+            ("Milano", "Via Torino", "2", "MI\x00"),
+            ("\r\n", "Via Torino", "2", None),
+            ("Milano", "Via Torino\x07", "2", None),
+            ("Milano", "Via Torino", "2\x7f", None),
+            ("Milano", "Via Torino", "2", "MI\r\n"),
+        ],
+    )
+    async def test_r4a5_r4d5_check_address_rejects_control_chars(
+        self,
+        tmp_path: Any,
+        monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+        comune: str,
+        indirizzo: str,
+        civico: str | None,
+        provincia: str | None,
+    ) -> None:
+        """R4A-5 & R4D-5: control characters in any address input return clean invalid_input."""
+        monkeypatch.setenv("FIBRA_ITALIA_DEBUG", "1")
+        service, mocks = _make_fake_service(tmp_path)
+        try:
+            with caplog.at_level("DEBUG"):
+                resp = await service.check_address_fiber(
+                    comune=comune,
+                    indirizzo=indirizzo,
+                    civico=civico,
+                    provincia=provincia,
+                )
+            assert resp.status == "invalid_input"
+            assert resp.verdict is None
+            assert resp.caveats == ["Input contains disallowed control characters."]
+            assert all(
+                not any(ord(ch) < 32 or ord(ch) == 127 for ch in rec.getMessage())
+                for rec in caplog.records
+            )
+            mocks["istat"].resolve_municipality.assert_not_called()
+            mocks["aruba"].check_address.assert_not_called()
+            mocks["agcom"].check_address.assert_not_called()
+            mocks["connetti"].check_address.assert_not_called()
+        finally:
+            await service.aclose()
+
+    @pytest.mark.parametrize(
+        ("comune", "provincia"),
+        [
+            ("Milano\x00", None),
+            ("\r\n", None),
+            ("Milano\x1b[31m", None),
+            ("Milano", "MI\r\n"),
+            ("Milano", "MI\x7f"),
+            ("Milano", "\x00"),
+        ],
+    )
+    async def test_r4a5_r4d5_get_municipality_rejects_control_chars(
+        self,
+        tmp_path: Any,
+        comune: str,
+        provincia: str | None,
+    ) -> None:
+        """R4A-5 & R4D-5: control characters in municipality inputs return clean invalid_input."""
+        service, mocks = _make_fake_service(tmp_path)
+        try:
+            resp = await service.get_municipality_coverage(comune=comune, provincia=provincia)
+            assert resp.status == "invalid_input"
+            assert resp.municipality is None
+            assert resp.caveats == ["Input contains disallowed control characters."]
+            mocks["istat"].resolve_municipality.assert_not_called()
+            mocks["agcom"].get_municipality_stats.assert_not_called()
+            mocks["connetti"].get_municipality_stats.assert_not_called()
+            mocks["bul"].get_municipality_stats.assert_not_called()
+        finally:
+            await service.aclose()
+
+    async def test_r4c1_register_tool_signature_guard_and_typeerror_fallback(
+        self,
+        tmp_path: Any,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """R4C-1: _register_tool degrades cleanly when tool() lacks or rejects annotations=."""
+        import fibra_italia_mcp.server as server_mod
+
+        # 1. Explicit signature without `annotations` or **kwargs skips annotations kwarg
+        class _OldSignatureMcp:
+            def __init__(self) -> None:
+                self.registered: list[Any] = []
+                self.calls: list[dict[str, Any]] = []
+
+            def tool(self, name: str | None = None, description: str | None = None) -> Any:
+                self.calls.append({"name": name, "description": description})
+
+                def _decorator(fn: Any) -> Any:
+                    self.registered.append(fn)
+                    return fn
+
+                return _decorator
+
+        old_mcp = _OldSignatureMcp()
+
+        def _sample_tool() -> str:
+            return "ok"
+
+        server_mod._register_tool(
+            old_mcp,
+            _sample_tool,
+            annotations=server_mod._READ_ONLY_TOOL_ANNOTATIONS or object(),
+        )
+        assert old_mcp.registered == [_sample_tool]
+        assert len(old_mcp.calls) == 1
+
+        # 2. Variadic **kwargs signature that raises TypeError on annotations= falls back cleanly
+        class _TypeErrorAnnotationsMcp:
+            def __init__(self) -> None:
+                self.registered: list[Any] = []
+                self.calls: list[dict[str, Any]] = []
+
+            def tool(self, *_args: Any, **kwargs: Any) -> Any:
+                self.calls.append(dict(kwargs))
+                if "annotations" in kwargs:
+                    raise TypeError(
+                        "FastMCP.tool() got an unexpected keyword argument 'annotations'"
+                    )
+
+                def _decorator(fn: Any) -> Any:
+                    self.registered.append(fn)
+                    return fn
+
+                return _decorator
+
+        te_mcp = _TypeErrorAnnotationsMcp()
+        server_mod._register_tool(
+            te_mcp,
+            _sample_tool,
+            annotations=server_mod._READ_ONLY_TOOL_ANNOTATIONS or object(),
+        )
+        assert te_mcp.registered == [_sample_tool]
+        assert len(te_mcp.calls) == 2
+        assert "annotations" in te_mcp.calls[0]
+        assert te_mcp.calls[1] == {}
+
+        # 3. End-to-end create_mcp_server with a FastMCP whose .tool rejects annotations=
+        real_fastmcp = server_mod.FastMCP
+
+        def _no_annotations_fastmcp(*args: Any, **kwargs: Any) -> Any:
+            instance = real_fastmcp(*args, **kwargs)
+            real_tool = instance.tool
+
+            def _wrapped_tool(*t_args: Any, **t_kwargs: Any) -> Any:
+                if "annotations" in t_kwargs:
+                    raise TypeError("unexpected keyword argument 'annotations'")
+                return real_tool(*t_args, **t_kwargs)
+
+            monkeypatch.setattr(instance, "tool", _wrapped_tool)
+            return instance
+
+        monkeypatch.setattr(server_mod, "FastMCP", _no_annotations_fastmcp)
+        service, _ = _make_fake_service(tmp_path)
+        try:
+            mcp_server = create_mcp_server(service=service)
+            tools = await mcp_server.list_tools()
+            assert {t.name for t in tools} == {
+                "check_address_fiber",
+                "get_municipality_coverage",
+            }
+        finally:
+            await service.aclose()

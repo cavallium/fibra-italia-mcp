@@ -931,3 +931,80 @@ async def test_r3cr2_istat_regions_match_pa_bolzano_and_pa_trento_with_taa(
             tn = await repo.resolve_by_name_and_region("Trento", "P.A. Trento")
             assert tn is not None
             assert tn.codice_istat == "022205"
+
+
+async def test_r4b10_r4b8_istat_pa_sigla_enforcement_and_cached_dataset_loader(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R4B-10 & R4B-8: P.A. Bolzano/Trento require BZ/TN sigla; loader avoids stale re-parse."""
+    from fibra_italia_mcp.cache import CachedDatasetLoader
+    from fibra_italia_mcp.sources import istat as istat_mod
+
+    rows = [
+        *_sample_rows(),
+        [
+            "04",
+            "022",
+            "022",
+            "205",
+            "022205",
+            "Trento",
+            "Trento",
+            None,
+            2,
+            "Nord-est",
+            "Trentino-Alto Adige/Südtirol",
+            "Trento",
+            2,
+            1,
+            "TN",
+            22205,
+            "L378",
+        ],
+    ]
+    xlsx_bytes = _build_istat_xlsx(rows)
+    parse_calls = 0
+    orig_parse = istat_mod._parse_istat_xlsx
+
+    def _counting_parse(data: bytes, *, validate: bool = True) -> object:
+        nonlocal parse_calls
+        parse_calls += 1
+        return orig_parse(data, validate=validate)
+
+    monkeypatch.setattr(istat_mod, "_parse_istat_xlsx", _counting_parse)
+
+    cache = DiskCache(tmp_path)
+    with respx.mock(assert_all_called=True) as mock:
+        mock.get(ISTAT_XLSX_URL).mock(
+            side_effect=[
+                httpx.Response(200, content=xlsx_bytes),
+                httpx.Response(503),
+                httpx.Response(503),
+            ]
+        )
+        async with create_stateless_client() as client:
+            repo = IstatRepository(client, cache)
+            assert isinstance(repo._loader, CachedDatasetLoader)
+
+            # R4B-10: Cross-PA mismatches MUST return None
+            assert await repo.resolve_by_name_and_region("Trento", "P.A. Bolzano") is None
+            assert await repo.resolve_by_name_and_region("Bolzano", "P.A. Trento") is None
+            # Matching PA returns exact municipality
+            bz = await repo.resolve_by_name_and_region("Bolzano", "P.A. Bolzano")
+            assert bz is not None
+            assert bz.codice_istat == "021008"
+            tn = await repo.resolve_by_name_and_region("Trento", "P.A. Trento")
+            assert tn is not None
+            assert tn.codice_istat == "022205"
+
+            # R4B-8: Stale outage retries reuse digest-cached index without re-parsing
+            path = cache._resolve_key_path("istat_elenco_comuni.xlsx")
+            age_file(path, 8 * 24 * 3600)
+            m1, _, cav1 = await repo.resolve_municipality("Milano")
+            m2, _, cav2 = await repo.resolve_municipality("Torino")
+            assert m1 is not None
+            assert m2 is not None
+            assert any("stale" in c.lower() for c in cav1)
+            assert any("stale" in c.lower() for c in cav2)
+            assert parse_calls == 1

@@ -12,8 +12,32 @@ requires-python = ">=3.10"
 authors = [
     { name = "Andrea Cavalli" },
 ]
+keywords = [
+    "mcp",
+    "ftth",
+    "fibra",
+    "italy",
+    "italia",
+    "agcom",
+    "broadband",
+    "pnrr",
+    "openfiber",
+    "fibercop",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Internet",
+    "Typing :: Typed",
+]
 dependencies = [
-    "mcp>=1.2",
+    "mcp>=1.9",
     "httpx>=0.27",
     "pydantic>=2.7",
     "openpyxl>=3.1",

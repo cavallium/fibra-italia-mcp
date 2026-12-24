@@ -36,6 +36,7 @@ SARDEGNA_PROVINCE_NAMES: frozenset[str] = frozenset(
 _ORDINAL_CHARS_RE = re.compile(r"[°ºª]")
 _NON_ALNUM_RE = re.compile(r"[^a-z0-9]+")
 _WHITESPACE_RE = re.compile(r"\s+")
+_FRATELLI_ABBREV_RE = re.compile(r"\bf\.?\s*lli\b")
 _THOUSANDS_DOT_RE = re.compile(r"^[+-]?[1-9]\d{0,2}(?:\.\d{3})+$")
 _DASH_PLACEHOLDERS: frozenset[str] = frozenset(
     {"-", "--", "\u2014", "\u2013", "n/a", "null", "none"}
@@ -278,6 +279,13 @@ _SUBSET_BLOCKING_TOKENS: frozenset[str] = frozenset(
     }
 )
 
+_SINGLE_LETTER_ROMAN: frozenset[str] = frozenset({"i", "v", "x"})
+_SAINT_SINGULAR_FULL: frozenset[str] = frozenset({"san", "santa", "santo", "sant"})
+_SAINT_PLURAL_FULL: frozenset[str] = frozenset(
+    {"santi", "santissimo", "santissima", "santissimi", "santissime"}
+)
+_PATRONYMIC_PREPOSITIONS: frozenset[str] = frozenset({"da", "di", "de", "del", "della"})
+
 _ROMAN_TO_ARABIC: dict[str, str] = {
     "i": "1",
     "ii": "2",
@@ -402,7 +410,7 @@ _RED_TOKENS: frozenset[str] = frozenset({"R", "ROS", "ROSSO", "ROSSA"})
 _BLACK_TOKENS: frozenset[str] = frozenset({"N", "NER", "NERO", "NERA"})
 
 _CIVIC_LEADING_LABEL_RE = re.compile(
-    r"^(?:num\.?|n[°º]\.?|n\.?|civ\.?|#)\s*",
+    r"^(?:num\.?|nr\.?|n[°º]\.?|n\.?|civico\b|civ\.?|#)\s*",
     re.IGNORECASE,
 )
 _CIVIC_BASE_RE = re.compile(r"^(\d+)(.*)$", re.ASCII)
@@ -415,9 +423,14 @@ _VALID_CIVIC_EXPONENT_RE = re.compile(
 
 _CAP_ONLY_RE = re.compile(r"^\d{5}$", re.ASCII)
 _CAP_LOCALITY_RE = re.compile(r"^\d{5}\s+[^\d\s].*$")
+_HYPHEN_CAP_TAIL_RE = re.compile(r"\s+[-\u2013\u2014]\s+\d{5}(?:\b.*)?$", re.ASCII)
 _ALPHA_LOCALITY_RE = re.compile(r"^[^\d]+$")
 
-_ISO_DATE_RE = re.compile(r"^(\d{4})[/-](\d{1,2})[/-](\d{1,2})(?:[T\s].*)?$", re.ASCII)
+_ISO_DATE_RE = re.compile(
+    r"^(\d{4})[/-](\d{1,2})[/-](\d{1,2})"
+    r"(?:[T\s]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?)?$",
+    re.ASCII,
+)
 _SLASH_OR_DMY_DATE_RE = re.compile(
     r"^(\d{1,2})[/-](\d{1,2})[/-](\d{2}|\d{4})"
     r"(?:\s+\d{1,2}:\d{2}(?::\d{2})?(?:\s*([AP]M))?)?$",
@@ -425,20 +438,25 @@ _SLASH_OR_DMY_DATE_RE = re.compile(
 )
 
 # Internal unit qualifier segments (e.g., "int. 3", "scala B", "piano 4", "piano 1°", "p.no 2")
-# Dotted abbreviations require a literal dot; full words require mandatory whitespace.
+# Dotted abbreviations require a literal trailing dot; dotless words (including "p.no") require
+# mandatory whitespace so no two keyword prefixes can ever overlap on the same token.
 # Unit values must be plausible short unit identifiers (digit-bearing, single letter,
 # roman numeral, or Italian floor keyword) — never arbitrary multi-letter words.
-_UNIT_DOTTED_KW = r"(?:int\.|sc\.|p\.no\.?|pal\.|ed\.|p\.)"
-_UNIT_WORD_KW = r"(?:int|interno|scala|piano|palazzina|edificio|blocco)"
+_UNIT_DOTTED_KW = r"(?:int\.|sc\.|p\.no\.|pal\.|ed\.|p\.)"
+_UNIT_WORD_KW = r"(?:int|interno|scala|piano|p\.no|palazzina|edificio|blocco)"
 _UNIT_VALUE = (
     r"(?:"
-    r"[A-Za-z0-9]*\d[A-Za-z0-9/-]*[°ºª]?"
+    r"[A-Za-z]*\d[A-Za-z0-9/-]*[°ºª]?"
     r"|terra|rialzato|seminterrato|interrato|ammezzato|attico"
     r"|ii|iii|iv|vi|vii|viii|ix"
     r"|[A-Za-z]"
     r")(?![A-Za-z0-9])"
 )
 _UNIT_SEGMENT = rf"(?:{_UNIT_DOTTED_KW}\s*{_UNIT_VALUE}|{_UNIT_WORD_KW}\s+{_UNIT_VALUE})"
+_UNIT_ONLY_RE = re.compile(
+    rf"^{_UNIT_SEGMENT}(?:[,;\s]+{_UNIT_SEGMENT})*$",
+    re.IGNORECASE,
+)
 _UNIT_CHAIN_RE = re.compile(
     rf"(?P<sep>[,;\s]+)(?P<units>{_UNIT_SEGMENT}(?:[,;\s]+{_UNIT_SEGMENT})*)\s*$",
     re.IGNORECASE,
@@ -446,13 +464,14 @@ _UNIT_CHAIN_RE = re.compile(
 
 _COLOR_WORD = r"(?:rosso|rossa|nero|nera|r|n)"
 _LATIN_MULT = r"(?:bis|ter|quater|quinquies)"
+_SNC_INLINE_PATTERN = r"s[./]?n(?:[./]?c)?\.?"
 
 _PREFIX_ENDS_WITH_CIVIC_RE = re.compile(
     rf"(?:"
-    rf"\d[A-Za-z0-9/-]*"
+    rf"\d[A-Za-z0-9]*(?:\s*[/-]\s*[A-Za-z0-9]+)*"
     rf"(?:\s+(?:{_LATIN_MULT}|[A-Za-z](?![A-Za-z])))?"
     rf"(?:\s+{_COLOR_WORD})?"
-    rf"|\bs\.?n\.?(?:c\.?)?"
+    rf"|\b{_SNC_INLINE_PATTERN}"
     rf")$",
     re.IGNORECASE,
 )
@@ -460,13 +479,11 @@ _PREFIX_ENDS_WITH_CIVIC_RE = re.compile(
 # Conservative trailing civic token pattern (only used when civico is None)
 _TRAILING_CIVICO_RE = re.compile(
     r"^(?P<street>.+?)\s+"
-    r"(?:(?:num\.?|n[°º]\.?|n\.?|civ\.?|#)\s*)?"
+    r"(?:(?:num\.?|nr\.?|n[°º]\.?|n\.?|civico\b|civ\.?|#)\s*)?"
     r"(?P<civico>"
-    r"s\.?n\.?c\.?"
-    r"|s\.?n\.?"
+    rf"{_SNC_INLINE_PATTERN}"
     r"|\d+(?:"
-    rf"(?:\s*/\s*[A-Za-z0-9]+)+(?:\s+{_COLOR_WORD})?"
-    rf"|\s*-\s*[A-Za-z0-9]+(?:\s+{_COLOR_WORD})?"
+    rf"(?:[A-Za-z]{{1,2}}(?![A-Za-z]))?(?:\s*[/-]\s*[A-Za-z0-9]+)+(?:\s+{_COLOR_WORD})?"
     rf"|\s*{_LATIN_MULT}(?:\s+{_COLOR_WORD})?"
     rf"|\s+{_COLOR_WORD}"
     rf"|\s*[A-Za-z](?![A-Za-z])(?:\s+{_COLOR_WORD})?"
@@ -683,6 +700,7 @@ def normalize_dug_prefix(street: str) -> str:
         if pattern.match(prepared):
             prepared = pattern.sub(replacement, prepared, count=1)
             break
+    prepared = _FRATELLI_ABBREV_RE.sub("fratelli", prepared)
     return normalize_text(prepared)
 
 
@@ -709,11 +727,12 @@ def extract_dug_and_body(street: str) -> tuple[str, str]:
     return _split_dug_prefix(normalized)
 
 
-def _is_roman_one(tokens: list[str], idx: int) -> bool:
-    """Return True if tokens[idx] == 'i' functions as Roman numeral I rather than article 'i'."""
-    if tokens[idx] != "i":
+def _is_contextual_single_letter_roman(tokens: list[str], idx: int) -> bool:
+    """Return True if single-letter Roman numeral (i, v, x) is a date or trailing regal ordinal."""
+    tok = tokens[idx]
+    if tok not in _SINGLE_LETTER_ROMAN:
         return False
-    if idx > 0 and tokens[idx - 1] in _PRECEDING_ARTICLE_PREPOSITIONS:
+    if tok == "i" and idx > 0 and tokens[idx - 1] in _PRECEDING_ARTICLE_PREPOSITIONS:
         return False
     if idx + 1 < len(tokens) and tokens[idx + 1] in _ITALIAN_MONTHS:
         return True
@@ -733,8 +752,10 @@ def _normalize_street_tokens(tokens: list[str]) -> list[str]:
     """Normalize contextual Roman numerals and spelled-out date words to Arabic digits."""
     normalized: list[str] = []
     for idx, tok in enumerate(tokens):
-        if tok == "i":
-            normalized.append("1" if _is_roman_one(tokens, idx) else tok)
+        if tok in _SINGLE_LETTER_ROMAN:
+            normalized.append(
+                _ROMAN_TO_ARABIC[tok] if _is_contextual_single_letter_roman(tokens, idx) else tok
+            )
         elif tok in _ROMAN_TO_ARABIC:
             normalized.append(_ROMAN_TO_ARABIC[tok])
         elif _is_spelled_date_number(tokens, idx):
@@ -750,8 +771,10 @@ def _swap_numeral_tokens(tokens: list[str]) -> list[str]:
     for idx, tok in enumerate(tokens):
         if tok in _ARABIC_TO_ROMAN:
             swapped.append(_ARABIC_TO_ROMAN[tok])
-        elif tok == "i":
-            swapped.append("1" if _is_roman_one(tokens, idx) else tok)
+        elif tok in _SINGLE_LETTER_ROMAN:
+            swapped.append(
+                _ROMAN_TO_ARABIC[tok] if _is_contextual_single_letter_roman(tokens, idx) else tok
+            )
         elif tok in _ROMAN_TO_ARABIC:
             swapped.append(_ROMAN_TO_ARABIC[tok])
         elif _is_spelled_date_number(tokens, idx):
@@ -790,6 +813,16 @@ def _extract_core_tokens_with_indices(
     return kept_tokens, kept_indices
 
 
+def _strip_body_stop_words(body_tokens: list[str]) -> list[str]:
+    core_tokens = [
+        tok
+        for idx, tok in enumerate(body_tokens)
+        if tok not in _STREET_STOP_WORDS
+        or (tok == "i" and _is_contextual_single_letter_roman(body_tokens, idx))
+    ]
+    return core_tokens or body_tokens
+
+
 def generate_street_query_variants(street: str) -> list[str]:
     """Produce up to 4 deduplicated fallback autocomplete queries for Italian streets.
 
@@ -813,53 +846,26 @@ def generate_street_query_variants(street: str) -> list[str]:
     def _with_dug(text: str) -> str:
         return f"{dug} {text}".strip() if dug else text
 
-    # 1. DUG-expanded full street
     _add(_with_dug(body))
-
     if not body:
         return variants
 
     body_tokens = body.split()
+    for alt in (_swap_numeral_tokens(body_tokens), _swap_spelled_date_to_roman(body_tokens)):
+        if alt != body_tokens:
+            _add(_with_dug(" ".join(alt)))
 
-    # 2. Arabic <-> Roman numeral / spelled-date swap (emit both Arabic and Roman for spelled dates)
-    swapped_tokens = _swap_numeral_tokens(body_tokens)
-    if swapped_tokens != body_tokens:
-        _add(_with_dug(" ".join(swapped_tokens)))
-
-    roman_date_tokens = _swap_spelled_date_to_roman(body_tokens)
-    if roman_date_tokens != body_tokens:
-        _add(_with_dug(" ".join(roman_date_tokens)))
-
-    # 3. Preposition/article-stripped street (preserving contextual Roman 'I')
-    core_tokens = [
-        tok
-        for idx, tok in enumerate(body_tokens)
-        if tok not in _STREET_STOP_WORDS or _is_roman_one(body_tokens, idx)
-    ]
-    if not core_tokens:
-        core_tokens = body_tokens
+    core_tokens = _strip_body_stop_words(body_tokens)
     if core_tokens != body_tokens:
         _add(_with_dug(" ".join(core_tokens)))
 
-    # 4. Core body-only (without DUG)
     _add(" ".join(core_tokens))
 
-    # Optional slot: swapped core body-only if room remains
     swapped_core = _swap_numeral_tokens(core_tokens)
     if swapped_core != core_tokens:
         _add(" ".join(swapped_core))
 
     return variants
-
-
-def _body_tokens_from_parts(body: str) -> frozenset[str]:
-    """Extract normalized body tokens (contextual Roman/date->Arabic + stop-word stripping)."""
-    tokens = body.split()
-    if not tokens:
-        return frozenset()
-    normalized_tokens = _normalize_street_tokens(tokens)
-    core_tokens, _ = _extract_core_tokens_with_indices(tokens, normalized_tokens)
-    return frozenset(core_tokens)
 
 
 def street_body_tokens(street: str) -> frozenset[str]:
@@ -869,9 +875,12 @@ def street_body_tokens(street: str) -> frozenset[str]:
     digits so 'Via XX Settembre', 'Via Venti Settembre', and 'Via 20 Settembre' share tokens.
     """
     _, body = extract_dug_and_body(street)
-    if not body:
+    tokens = body.split()
+    if not tokens:
         return frozenset()
-    return _body_tokens_from_parts(body)
+    normalized_tokens = _normalize_street_tokens(tokens)
+    core_tokens, _ = _extract_core_tokens_with_indices(tokens, normalized_tokens)
+    return frozenset(core_tokens)
 
 
 def _is_trailing_regal_roman_only(raw_tokens: list[str], nums: set[str]) -> bool:
@@ -880,14 +889,65 @@ def _is_trailing_regal_roman_only(raw_tokens: list[str], nums: set[str]) -> bool
         return False
     last_idx = len(raw_tokens) - 1
     last_raw = raw_tokens[last_idx]
-    if last_raw == "i":
-        return _is_roman_one(raw_tokens, last_idx) and "1" in nums
+    if last_raw in _SINGLE_LETTER_ROMAN:
+        return (
+            _is_contextual_single_letter_roman(raw_tokens, last_idx)
+            and _ROMAN_TO_ARABIC[last_raw] in nums
+        )
     return last_raw in _ROMAN_TO_ARABIC and _ROMAN_TO_ARABIC[last_raw] in nums
+
+
+def _is_saint_abbrev_pair(a: str, b: str) -> bool:
+    if (a == "s" and b in _SAINT_SINGULAR_FULL) or (b == "s" and a in _SAINT_SINGULAR_FULL):
+        return True
+    return (a == "ss" and b in _SAINT_PLURAL_FULL) or (b == "ss" and a in _SAINT_PLURAL_FULL)
+
+
+def _is_given_initial_pair(a: str, b: str) -> bool:
+    if len(a) == 1 and a.isalpha() and len(b) > 1 and b.isalpha():
+        return b not in _SUBSET_BLOCKING_TOKENS and b[0] == a
+    if len(b) == 1 and b.isalpha() and len(a) > 1 and a.isalpha():
+        return a not in _SUBSET_BLOCKING_TOKENS and a[0] == b
+    return False
+
+
+def _score_abbrev_or_initial_tokens(tokens_a: list[str], tokens_b: list[str]) -> float:
+    """Score equal-length token sequences differing only by saint abbrevs or leading initials."""
+    if len(tokens_a) != len(tokens_b) or len(tokens_a) < 2:
+        return 0.0
+
+    suffix_len = 0
+    while suffix_len < len(tokens_a) and tokens_a[-(suffix_len + 1)] == tokens_b[-(suffix_len + 1)]:
+        suffix_len += 1
+
+    if suffix_len == len(tokens_a):
+        return 1.0
+
+    has_exact = any(x == y for x, y in zip(tokens_a, tokens_b, strict=True))
+    if has_exact and all(
+        x == y or _is_saint_abbrev_pair(x, y) for x, y in zip(tokens_a, tokens_b, strict=True)
+    ):
+        return 0.95
+
+    if suffix_len == 0:
+        return 0.0
+    prefix_len = len(tokens_a) - suffix_len
+    if prefix_len > 2:
+        return 0.0
+
+    if all(
+        x == y or _is_saint_abbrev_pair(x, y) or _is_given_initial_pair(x, y)
+        for x, y in zip(tokens_a[:prefix_len], tokens_b[:prefix_len], strict=True)
+    ):
+        return 0.90
+    return 0.0
 
 
 def _score_strict_subset(
     *,
     smaller_core: list[str],
+    smaller_raw: list[str],
+    smaller_indices: list[int],
     larger_core: list[str],
     larger_raw: list[str],
     larger_indices: list[int],
@@ -917,17 +977,63 @@ def _score_strict_subset(
 
     # Legitimate omitted leading given name(s) before a surname:
     # smaller_core must be a contiguous suffix of larger_core, with 1-2 non-blocking prefix tokens
-    # and no preposition/qualifier/toponymic word anywhere before the matched suffix in larger_raw.
+    # and no preposition/qualifier/toponymic word before the matched suffix (except an identical
+    # patronymic preposition already present immediately before the suffix in smaller_raw).
     k = len(smaller_core)
     if len(larger_core) > k and larger_core[-k:] == smaller_core:
         prefix_core = larger_core[:-k]
         if 1 <= len(prefix_core) <= 2:
             suffix_start_raw_idx = larger_indices[-k]
             raw_before_suffix = larger_raw[:suffix_start_raw_idx]
+            if (
+                raw_before_suffix
+                and raw_before_suffix[-1] in _PATRONYMIC_PREPOSITIONS
+                and smaller_indices[0] > 0
+                and smaller_raw[smaller_indices[0] - 1] == raw_before_suffix[-1]
+            ):
+                raw_before_suffix = raw_before_suffix[:-1]
             if not any(tok in _SUBSET_BLOCKING_TOKENS for tok in raw_before_suffix):
                 return 0.75 + 0.20 * jaccard
 
     return 0.5 * jaccard
+
+
+def _check_numeric_compatibility(
+    req_raw: list[str],
+    req_norm: list[str],
+    cand_raw: list[str],
+    cand_norm: list[str],
+) -> tuple[bool, bool]:
+    """Return (compatible, regal_match) enforcing strict numeric agreement across street tokens."""
+    req_nums = {tok for tok in req_norm if any(ch.isdigit() for ch in tok)}
+    cand_nums = {tok for tok in cand_norm if any(ch.isdigit() for ch in tok)}
+    if req_nums == cand_nums:
+        return True, False
+    regal_match = (not cand_nums and _is_trailing_regal_roman_only(req_raw, req_nums)) or (
+        not req_nums and _is_trailing_regal_roman_only(cand_raw, cand_nums)
+    )
+    return regal_match, regal_match
+
+
+def _best_abbrev_score(
+    req_norm: list[str],
+    cand_norm: list[str],
+    req_core: list[str],
+    cand_core: list[str],
+    *,
+    regal_match: bool,
+) -> float:
+    score = max(
+        _score_abbrev_or_initial_tokens(req_norm, cand_norm),
+        _score_abbrev_or_initial_tokens(req_core, cand_core),
+    )
+    if not regal_match:
+        return score
+    if len(cand_core) == len(req_core) + 1:
+        return max(score, 0.95 * _score_abbrev_or_initial_tokens(req_core, cand_core[:-1]))
+    if len(req_core) == len(cand_core) + 1:
+        return max(score, 0.95 * _score_abbrev_or_initial_tokens(req_core[:-1], cand_core))
+    return score
 
 
 def street_match_score(requested: str, candidate: str) -> float:
@@ -939,6 +1045,8 @@ def street_match_score(requested: str, candidate: str) -> float:
       ('Via XX Settembre' == 'Via Venti Settembre' == 'Via 20 Settembre' -> 1.0).
     - Enforces numeric agreement so highway/date/regal numbers never cross-match
       ('Strada Statale 16' vs 'Strada Statale 18' -> 0.0, 'Umberto I' vs 'Umberto II' -> 0.0).
+    - Supports Italian saint abbreviations ('S.'/'SS.'), leading given-name initials
+      ('G. Garibaldi' <-> 'Giuseppe Garibaldi'), and patronymic surnames ('Da Vinci').
     - Allows strict subset matches only for genuine leading given-name omissions, trailing regal
       ordinals, or numbered highway route names — rejecting toponymic/qualifier false positives
       ('Via Milano' vs 'Via Giovanni da Milano', 'Via Roma' vs 'Via Roma Libera').
@@ -952,60 +1060,48 @@ def street_match_score(requested: str, candidate: str) -> float:
 
     dug_req, body_req = _split_dug_prefix(norm_req)
     dug_cand, body_cand = _split_dug_prefix(norm_cand)
-    if dug_req and dug_cand and dug_req != dug_cand:
-        return 0.0
-
     req_raw = body_req.split()
     cand_raw = body_cand.split()
-    if not req_raw or not cand_raw:
+    if (dug_req and dug_cand and dug_req != dug_cand) or not req_raw or not cand_raw:
         return 0.0
 
     req_norm = _normalize_street_tokens(req_raw)
     cand_norm = _normalize_street_tokens(cand_raw)
-
-    req_nums = {tok for tok in req_norm if any(ch.isdigit() for ch in tok)}
-    cand_nums = {tok for tok in cand_norm if any(ch.isdigit() for ch in tok)}
-    regal_match = False
-    if req_nums != cand_nums:
-        # Allow optional omitted trailing regal Roman suffix (e.g. 'Corso Umberto I' vs
-        # 'Corso Umberto') when the other side has no numbers at all.
-        regal_match = (not cand_nums and _is_trailing_regal_roman_only(req_raw, req_nums)) or (
-            not req_nums and _is_trailing_regal_roman_only(cand_raw, cand_nums)
-        )
-        if not regal_match:
-            return 0.0
+    compatible, regal_match = _check_numeric_compatibility(req_raw, req_norm, cand_raw, cand_norm)
+    if not compatible:
+        return 0.0
 
     req_core, req_indices = _extract_core_tokens_with_indices(req_raw, req_norm)
     cand_core, cand_indices = _extract_core_tokens_with_indices(cand_raw, cand_norm)
     ta = frozenset(req_core)
     tb = frozenset(cand_core)
-    if not ta or not tb:
-        return 0.0
-
     inter = ta & tb
     if not inter:
         return 0.0
-
-    jaccard = len(inter) / len(ta | tb)
     if ta == tb:
         return 1.0
-    if ta < tb:
+
+    abbrev_score = _best_abbrev_score(
+        req_norm, cand_norm, req_core, cand_core, regal_match=regal_match
+    )
+    if abbrev_score > 0.0:
+        return abbrev_score
+
+    jaccard = len(inter) / len(ta | tb)
+    if ta < tb or tb < ta:
+        if ta < tb:
+            smaller = (req_core, req_raw, req_indices)
+            larger = (cand_core, cand_raw, cand_indices)
+        else:
+            smaller = (cand_core, cand_raw, cand_indices)
+            larger = (req_core, req_raw, req_indices)
         return _score_strict_subset(
-            smaller_core=req_core,
-            larger_core=cand_core,
-            larger_raw=cand_raw,
-            larger_indices=cand_indices,
-            dug_req=dug_req,
-            dug_cand=dug_cand,
-            regal_match=regal_match,
-            jaccard=jaccard,
-        )
-    if tb < ta:
-        return _score_strict_subset(
-            smaller_core=cand_core,
-            larger_core=req_core,
-            larger_raw=req_raw,
-            larger_indices=req_indices,
+            smaller_core=smaller[0],
+            smaller_raw=smaller[1],
+            smaller_indices=smaller[2],
+            larger_core=larger[0],
+            larger_raw=larger[1],
+            larger_indices=larger[2],
             dug_req=dug_req,
             dug_cand=dug_cand,
             regal_match=regal_match,
@@ -1029,6 +1125,27 @@ def normalize_istat_code(code: str | int) -> str:
     return raw.zfill(6)
 
 
+def _resolve_dmy_order(
+    first: int,
+    second: int,
+    *,
+    year_len: int,
+    ampm: str | None,
+    prefer_day_first: bool | None,
+) -> tuple[int, int]:
+    """Return (month, day) honoring unambiguous bounds and Italian/US date conventions."""
+    if first > 12 >= second:
+        return second, first
+    if second > 12 >= first:
+        return first, second
+    day_first = (
+        prefer_day_first
+        if prefer_day_first is not None
+        else (False if ampm is not None else year_len == 4)
+    )
+    return (second, first) if day_first else (first, second)
+
+
 def normalize_iso_date(
     value: str | None,
     *,
@@ -1039,12 +1156,12 @@ def normalize_iso_date(
     Returns:
         - Canonical 'YYYY-MM-DD' when parseable as a valid calendar date.
         - Stripped original string when non-empty and not parseable as a date.
-        - None when value is None, empty/whitespace, or a dash placeholder.
+        - None when value is None, empty/whitespace, or a placeholder token.
     """
     if value is None:
         return None
     cleaned = value.strip()
-    if not cleaned or cleaned in {"-", "--", "\u2014", "\u2013"}:
+    if not cleaned or cleaned.lower() in _DASH_PLACEHOLDERS:
         return None
 
     iso_match = _ISO_DATE_RE.fullmatch(cleaned)
@@ -1054,44 +1171,27 @@ def normalize_iso_date(
             int(iso_match.group(2)),
             int(iso_match.group(3)),
         )
-        try:
-            return datetime.date(year, month, day).isoformat()
-        except ValueError:
-            return cleaned
-
-    dmy_match = _SLASH_OR_DMY_DATE_RE.fullmatch(cleaned)
-    if dmy_match:
-        first = int(dmy_match.group(1))
-        second = int(dmy_match.group(2))
+    elif dmy_match := _SLASH_OR_DMY_DATE_RE.fullmatch(cleaned):
         year_raw = dmy_match.group(3)
-        ampm = dmy_match.group(4)
-        year = 2000 + int(year_raw) if len(year_raw) == 2 else int(year_raw)
-
-        # Unambiguous bounds take precedence; otherwise honor prefer_day_first
-        # (defaulting to US month-first when AM/PM is present, Italian DD/MM/YYYY for 4-digit
-        # years without AM/PM, and Connetti M/D/YY for 2-digit years).
-        if first > 12 >= second:
-            day, month = first, second
-        elif second > 12 >= first:
-            month, day = first, second
+        year_num = int(year_raw)
+        if len(year_raw) == 2:
+            year = 2000 + year_num if year_num <= 79 else 1900 + year_num
         else:
-            if prefer_day_first is not None:
-                day_first = prefer_day_first
-            elif ampm is not None:
-                day_first = False
-            else:
-                day_first = len(year_raw) == 4
-            if day_first:
-                day, month = first, second
-            else:
-                month, day = first, second
+            year = year_num
+        month, day = _resolve_dmy_order(
+            int(dmy_match.group(1)),
+            int(dmy_match.group(2)),
+            year_len=len(year_raw),
+            ampm=dmy_match.group(4),
+            prefer_day_first=prefer_day_first,
+        )
+    else:
+        return cleaned
 
-        try:
-            return datetime.date(year, month, day).isoformat()
-        except ValueError:
-            return cleaned
-
-    return cleaned
+    try:
+        return datetime.date(year, month, day).isoformat()
+    except ValueError:
+        return cleaned
 
 
 def _strip_trailing_unit_qualifiers(
@@ -1124,6 +1224,34 @@ def _strip_trailing_unit_qualifiers(
         return prefix.rstrip(",; ").strip(), units
 
 
+def _parse_civic_remainder(remainder: str, raw_civico: str) -> tuple[str, str]:
+    """Parse civic exponent tokens and optional red/black color suffix."""
+    tokens = [tok for tok in _CIVIC_SPLIT_RE.split(remainder) if tok]
+    if not tokens:
+        return "", ""
+    if any(not _CIVIC_EXP_TOKEN_RE.fullmatch(tok) for tok in tokens):
+        raise ValueError(f"Invalid civic number: {raw_civico!r}")
+
+    color = ""
+    if tokens[-1] in _RED_TOKENS:
+        color = "R"
+        tokens.pop()
+    elif tokens[-1] in _BLACK_TOKENS:
+        color = "N"
+        tokens.pop()
+
+    if len(tokens) > 2:
+        raise ValueError(f"Invalid civic number (too many exponent segments): {raw_civico!r}")
+
+    normalized_tokens: list[str] = []
+    for tok in tokens:
+        if not _VALID_CIVIC_EXPONENT_RE.fullmatch(tok):
+            raise ValueError(f"Invalid civic number (invalid exponent {tok!r}): {raw_civico!r}")
+        normalized_tokens.append((tok.lstrip("0") or "0") if is_ascii_digits(tok) else tok)
+
+    return "/".join(normalized_tokens), color
+
+
 def normalize_civico(civico: str) -> CivicKey:
     """Parse an Italian civic number into a canonical 3-tuple CivicKey."""
     if not isinstance(civico, str):
@@ -1134,12 +1262,10 @@ def normalize_civico(civico: str) -> CivicKey:
     cleaned, _ = _strip_trailing_unit_qualifiers(civico.strip(), require_preceding_civic=False)
     cleaned = _CIVIC_LEADING_LABEL_RE.sub("", cleaned).strip()
     cleaned = _strip_accents(cleaned).upper().strip()
-
     if not cleaned:
         raise ValueError(f"Invalid civic number: {civico!r}")
 
-    compact = re.sub(r"[\s./-]+", "", cleaned)
-    if compact in _SNC_TOKENS:
+    if re.sub(r"[\s./-]+", "", cleaned) in _SNC_TOKENS:
         return CivicKey("SNC", "", "")
 
     match = _CIVIC_BASE_RE.match(cleaned)
@@ -1154,29 +1280,7 @@ def normalize_civico(civico: str) -> CivicKey:
     if not remainder:
         return CivicKey(base, "", "")
 
-    tokens = [tok for tok in _CIVIC_SPLIT_RE.split(remainder) if tok]
-    if not tokens:
-        return CivicKey(base, "", "")
-
-    for tok in tokens:
-        if not _CIVIC_EXP_TOKEN_RE.fullmatch(tok):
-            raise ValueError(f"Invalid civic number: {civico!r}")
-
-    color = ""
-    if tokens[-1] in _RED_TOKENS:
-        color = "R"
-        tokens.pop()
-    elif tokens[-1] in _BLACK_TOKENS:
-        color = "N"
-        tokens.pop()
-
-    if len(tokens) > 2:
-        raise ValueError(f"Invalid civic number (too many exponent segments): {civico!r}")
-    for tok in tokens:
-        if not _VALID_CIVIC_EXPONENT_RE.fullmatch(tok):
-            raise ValueError(f"Invalid civic number (invalid exponent {tok!r}): {civico!r}")
-
-    exponent = "/".join(tokens) if tokens else ""
+    exponent, color = _parse_civic_remainder(remainder, civico)
     return CivicKey(base, exponent, color)
 
 
@@ -1198,6 +1302,8 @@ def _is_cap_segment(segment: str) -> bool:
 
 def _is_non_snc_alpha_locality(segment: str) -> bool:
     if not _ALPHA_LOCALITY_RE.fullmatch(segment):
+        return False
+    if _UNIT_ONLY_RE.fullmatch(segment):
         return False
     compact = re.sub(r"[\s./-]+", "", _strip_accents(segment).upper())
     return compact not in _SNC_TOKENS
@@ -1264,6 +1370,41 @@ def _try_parse_inline_civico(candidate_text: str) -> tuple[str, str, CivicKey] |
     return None
 
 
+def _try_parse_trimmed_comma_address(
+    cleaned_street: str,
+    unit_parts: list[str],
+    unit_info: str | None,
+) -> ParsedAddress | None:
+    """Strip trailing comma CAP/locality segments and re-check trailing units + inline civico."""
+    if "," not in cleaned_street:
+        return None
+    trimmed_street, saw_cap = _strip_trailing_cap_and_locality_segments(cleaned_street)
+    if trimmed_street == cleaned_street:
+        return None
+
+    trimmed_street, trimmed_unit = _strip_trailing_unit_qualifiers(
+        trimmed_street,
+        require_preceding_civic=True,
+    )
+    trimmed_unit_info = "; ".join([*unit_parts, trimmed_unit]) if trimmed_unit else unit_info
+    split_trimmed = _try_parse_inline_civico(trimmed_street)
+    if split_trimmed is not None:
+        return ParsedAddress(
+            street=split_trimmed[0],
+            civico=split_trimmed[1],
+            civic_key=split_trimmed[2],
+            unit_info=trimmed_unit_info,
+        )
+    if saw_cap:
+        return ParsedAddress(
+            street=trimmed_street,
+            civico=None,
+            civic_key=None,
+            unit_info=trimmed_unit_info,
+        )
+    return None
+
+
 def parse_address_and_civico(
     indirizzo: str,
     civico: str | None = None,
@@ -1275,9 +1416,7 @@ def parse_address_and_civico(
         require_preceding_civic=True,
     )
 
-    unit_parts: list[str] = []
-    if street_unit:
-        unit_parts.append(street_unit)
+    unit_parts: list[str] = [street_unit] if street_unit else []
 
     if civico is not None and civico.strip():
         cleaned_civico, civico_unit = _strip_trailing_unit_qualifiers(
@@ -1295,26 +1434,20 @@ def parse_address_and_civico(
             unit_info="; ".join(unit_parts) if unit_parts else None,
         )
 
+    hyphen_stripped = _HYPHEN_CAP_TAIL_RE.sub("", cleaned_street).strip()
+    if hyphen_stripped and hyphen_stripped != cleaned_street:
+        cleaned_street, extra_unit = _strip_trailing_unit_qualifiers(
+            hyphen_stripped,
+            require_preceding_civic=True,
+        )
+        if extra_unit:
+            unit_parts.append(extra_unit)
+
     unit_info = "; ".join(unit_parts) if unit_parts else None
 
-    if "," in cleaned_street:
-        trimmed_street, saw_cap = _strip_trailing_cap_and_locality_segments(cleaned_street)
-        if trimmed_street != cleaned_street:
-            split_trimmed = _try_parse_inline_civico(trimmed_street)
-            if split_trimmed is not None:
-                return ParsedAddress(
-                    street=split_trimmed[0],
-                    civico=split_trimmed[1],
-                    civic_key=split_trimmed[2],
-                    unit_info=unit_info,
-                )
-            if saw_cap:
-                return ParsedAddress(
-                    street=trimmed_street,
-                    civico=None,
-                    civic_key=None,
-                    unit_info=unit_info,
-                )
+    trimmed_parsed = _try_parse_trimmed_comma_address(cleaned_street, unit_parts, unit_info)
+    if trimmed_parsed is not None:
+        return trimmed_parsed
 
     split_direct = _try_parse_inline_civico(cleaned_street)
     if split_direct is not None:

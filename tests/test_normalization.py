@@ -1,5 +1,7 @@
 """Unit tests for Italian address, municipality, and civic normalization."""
 
+import time
+
 import pytest
 
 from fibra_italia_mcp.models import MunicipalityRef
@@ -273,6 +275,72 @@ class TestTextAndDugNormalization:
         assert p_sr_civ.street == "SR 11"
         assert p_sr_civ.civico == "42"
 
+    def test_r4a4_single_letter_roman_initial_vs_date_and_regal(self) -> None:
+        """R4A-4/R4D-4: single-letter V/X keeps initials intact while converting dates/regal."""
+        assert street_body_tokens("Via V. Emanuele") == frozenset({"v", "emanuele"})
+        assert street_body_tokens("Via V. Veneto") == frozenset({"v", "veneto"})
+        assert street_body_tokens("Via V. Alfieri") == frozenset({"v", "alfieri"})
+
+        emanuele_variants = generate_street_query_variants("Via V. Emanuele")
+        assert "via 5 emanuele" not in emanuele_variants
+        assert "5 emanuele" not in emanuele_variants
+
+        veneto_variants = generate_street_query_variants("Via V. Veneto")
+        assert "via 5 veneto" not in veneto_variants
+
+        # Dates and trailing regal positions still convert V -> 5 and X -> 10
+        assert street_match_score("Via V Maggio", "Via 5 Maggio") == 1.0
+        assert street_match_score("Via X Marzo", "Via 10 Marzo") == 1.0
+        assert street_match_score("Via Carlo V", "Via Carlo 5") == 1.0
+        assert street_match_score("Via Pio X", "Via Pio 10") == 1.0
+        assert street_match_score("Via Leone X", "Via Leone 10") == 1.0
+
+    @pytest.mark.parametrize(
+        ("requested", "candidate", "min_score"),
+        [
+            ("Via F.lli Rosselli", "Via Fratelli Rosselli", 1.0),
+            ("Via F. lli Cervi", "Via Fratelli Cervi", 1.0),
+            ("Via Flli Bandiera", "Via Fratelli Bandiera", 1.0),
+            ("Via S. Marco", "Via San Marco", 0.85),
+            ("Via S. Lucia", "Via Santa Lucia", 0.85),
+            ("Via S. Stefano", "Via Santo Stefano", 0.85),
+            ("Via SS. Apostoli", "Via Santi Apostoli", 0.85),
+            ("Piazza SS. Annunziata", "Piazza della Santissima Annunziata", 0.85),
+            ("Via G. Garibaldi", "Via Giuseppe Garibaldi", 0.85),
+            ("Via V. Emanuele", "Via Vittorio Emanuele", 0.85),
+            ("Corso V. Emanuele II", "Corso Vittorio Emanuele II", 0.85),
+            ("Via C. Colombo", "Via Cristoforo Colombo", 0.85),
+            ("Via L. Da Vinci", "Via Leonardo Da Vinci", 0.85),
+            ("Via M. Polo", "Via Marco Polo", 0.85),
+            ("Via Da Vinci", "Via Leonardo Da Vinci", 0.80),
+            ("Via Di Vittorio", "Via Giuseppe Di Vittorio", 0.80),
+            ("Via Della Robbia", "Via Luca Della Robbia", 0.80),
+        ],
+    )
+    def test_r4a4_abbreviations_initials_and_patronymic_surnames_match(
+        self, requested: str, candidate: str, min_score: float
+    ) -> None:
+        """R4A-4 / R4D-4: Italian street abbreviations, given-name initials, and patronymics."""
+        assert street_match_score(requested, candidate) >= min_score
+        assert street_match_score(candidate, requested) >= min_score
+
+    @pytest.mark.parametrize(
+        ("requested", "candidate"),
+        [
+            ("Via M. Garibaldi", "Via Giuseppe Garibaldi"),
+            ("Via S. Marco", "Via San Paolo"),
+            ("Piazza G. Garibaldi", "Via Giuseppe Garibaldi"),
+            ("Via Milano", "Via Giovanni da Milano"),
+            ("Via Roma", "Via Martiri di Roma"),
+            ("Via M. Rosa", "Via Monte Rosa"),
+        ],
+    )
+    def test_r4a4_wrong_initials_and_non_patronymic_subsets_still_rejected(
+        self, requested: str, candidate: str
+    ) -> None:
+        assert street_match_score(requested, candidate) < 0.55
+        assert street_match_score(candidate, requested) < 0.55
+
 
 class TestIstatDateAndSardegna:
     def test_is_ascii_digits(self) -> None:
@@ -372,6 +440,32 @@ class TestIstatDateAndSardegna:
         """R3D-2 & R3A-10: support .NET AM/PM timestamps, HH:MM:SS, and YYYY/MM/DD."""
         assert normalize_iso_date(raw, prefer_day_first=prefer_day_first) == expected
 
+    @pytest.mark.parametrize(
+        ("raw", "expected"),
+        [
+            ("N/A", None),
+            ("n/a", None),
+            ("null", None),
+            ("NULL", None),
+            ("none", None),
+            ("None", None),
+            ("\u2014", None),
+            ("\u2013", None),
+            ("2026-10-05 garbage", "2026-10-05 garbage"),
+            ("2026-10-05T14:22:00+02:00", "2026-10-05"),
+            ("2026-10-05T14:22:00.123Z", "2026-10-05"),
+            ("15/03/99", "1999-03-15"),
+            ("15/03/80", "1980-03-15"),
+            ("15/03/79", "2079-03-15"),
+            ("6/18/26", "2026-06-18"),
+        ],
+    )
+    def test_r4a10_normalize_iso_date_placeholders_strict_suffix_and_pivot(
+        self, raw: str, expected: str | None
+    ) -> None:
+        """R4A-10: dash/NA placeholders, strict ISO time/TZ suffix, and 2-digit year pivot."""
+        assert normalize_iso_date(raw) == expected
+
     def test_sardegna_prov_sigle_contains_historic_and_2026(self) -> None:
         assert isinstance(SARDEGNA_PROV_SIGLE, frozenset)
         assert set(SARDEGNA_PROV_SIGLE) == {"CA", "CI", "NU", "OG", "OR", "OT", "SS", "SU", "VS"}
@@ -413,7 +507,19 @@ class TestCivicKeyNormalization:
             ("10/1/A", CivicKey("10", "1/A", "")),
             ("sn", CivicKey("SNC", "", "")),
             ("s.n.", CivicKey("SNC", "", "")),
+            ("S/N", CivicKey("SNC", "", "")),
+            ("S/N/C", CivicKey("SNC", "", "")),
             ("10 int. 3", CivicKey("10", "", "")),
+            ("nr. 10", CivicKey("10", "", "")),
+            ("nr 10/A", CivicKey("10", "A", "")),
+            ("civico 10", CivicKey("10", "", "")),
+            ("10/01", CivicKey("10", "1", "")),
+            ("10/001", CivicKey("10", "1", "")),
+            ("10/0", CivicKey("10", "0", "")),
+            ("10/00", CivicKey("10", "0", "")),
+            ("10/01/A", CivicKey("10", "1/A", "")),
+            ("10A/B", CivicKey("10", "A/B", "")),
+            ("10-12/A", CivicKey("10", "12/A", "")),
         ],
     )
     def test_normalize_civico_canonical(self, raw: str, expected: CivicKey) -> None:
@@ -741,6 +847,160 @@ class TestParseAddressAndCivico:
         assert parsed.street == "Via Roma, traversa destra"
         assert parsed.civico is None
         assert parsed.civic_key is None
+
+    @pytest.mark.parametrize(
+        "adversarial",
+        [
+            "Via Roma 1 " + "p.111 " * 35 + "!",
+            "Via Roma 1 " + "p.11 " * 28 + "!",
+            "Via Roma 1 " + "p.no1 " * 35 + "!",
+            "a " + "p.no1 " * 35 + "!",
+            "p.no1 " * 35 + "!",
+        ],
+    )
+    def test_r4a1_unit_qualifier_regex_no_redos(self, adversarial: str) -> None:
+        """R4A-1 / R4-CR1: unit regexes must run in linear time (<20ms) on adversarial chains."""
+        from fibra_italia_mcp.normalization import _UNIT_ONLY_RE
+
+        start = time.perf_counter()
+        parsed = parse_address_and_civico(adversarial)
+        elapsed_chain = time.perf_counter() - start
+        assert elapsed_chain < 0.02, f"Potential ReDoS in chain parse: {elapsed_chain * 1000:.1f}ms"
+        assert parsed.street
+
+        start_comma = time.perf_counter()
+        parsed_comma = parse_address_and_civico(f"Via Roma 1, {adversarial}")
+        elapsed_comma = time.perf_counter() - start_comma
+        assert elapsed_comma < 0.02, f"Potential ReDoS in comma parse: {elapsed_comma * 1000:.1f}ms"
+        assert parsed_comma.street
+
+        start_only = time.perf_counter()
+        assert _UNIT_ONLY_RE.fullmatch(adversarial) is None
+        elapsed_only = time.perf_counter() - start_only
+        assert elapsed_only < 0.02, f"Potential ReDoS in _UNIT_ONLY_RE: {elapsed_only * 1000:.1f}ms"
+
+    @pytest.mark.parametrize(
+        ("raw", "expected_unit"),
+        [
+            ("Via Roma 10 p.no 2", "p.no 2"),
+            ("Via Roma 10 p.no. 2", "p.no. 2"),
+            ("Via Roma 10, p.no 2", "p.no 2"),
+            ("Via Roma 10, p.no. 2", "p.no. 2"),
+        ],
+    )
+    def test_r4cr1_pno_unit_qualifiers_strip_cleanly(self, raw: str, expected_unit: str) -> None:
+        """R4-CR1: dotless 'p.no 2' and dotted 'p.no. 2' still strip cleanly."""
+        parsed = parse_address_and_civico(raw)
+        assert parsed.street == "Via Roma"
+        assert parsed.civico == "10"
+        assert parsed.civic_key == CivicKey("10", "", "")
+        assert parsed.unit_info == expected_unit
+
+    @pytest.mark.parametrize(
+        ("raw", "expected_street", "expected_civico", "expected_key", "expected_unit_sub"),
+        [
+            (
+                "Via Roma 10, int. 3, 20121 Milano",
+                "Via Roma",
+                "10",
+                CivicKey("10", "", ""),
+                "int. 3",
+            ),
+            (
+                "Via Roma, 10, int. 3, Milano",
+                "Via Roma",
+                "10",
+                CivicKey("10", "", ""),
+                "int. 3",
+            ),
+            (
+                "Via Roma 10, Scala B, Int. 3, Milano",
+                "Via Roma",
+                "10",
+                CivicKey("10", "", ""),
+                "scala b",
+            ),
+            (
+                "Via Roma 10, Scala B, 20121 Milano",
+                "Via Roma",
+                "10",
+                CivicKey("10", "", ""),
+                "scala b",
+            ),
+            (
+                "Via Roma 10 / A int. 3",
+                "Via Roma",
+                "10 / A",
+                CivicKey("10", "A", ""),
+                "int. 3",
+            ),
+            (
+                "Via Roma 10 - A int. 3",
+                "Via Roma",
+                "10 - A",
+                CivicKey("10", "A", ""),
+                "int. 3",
+            ),
+            (
+                "Via Roma S/N int. 2",
+                "Via Roma",
+                "S/N",
+                CivicKey("SNC", "", ""),
+                "int. 2",
+            ),
+            (
+                "Via Torino 2, int. 3 - 20123 Milano",
+                "Via Torino",
+                "2",
+                CivicKey("2", "", ""),
+                "int. 3",
+            ),
+        ],
+    )
+    def test_r4a2_units_before_cap_and_spaced_exponents_or_sn(
+        self,
+        raw: str,
+        expected_street: str,
+        expected_civico: str,
+        expected_key: CivicKey,
+        expected_unit_sub: str,
+    ) -> None:
+        """R4A-2: unit qualifiers before CAP/city and after spaced exponents or S/N."""
+        parsed = parse_address_and_civico(raw)
+        assert parsed.street == expected_street
+        assert parsed.civico == expected_civico
+        assert parsed.civic_key == expected_key
+        assert parsed.unit_info is not None
+        assert expected_unit_sub in parsed.unit_info.lower()
+
+    @pytest.mark.parametrize(
+        ("raw", "expected_street", "expected_civico", "expected_key"),
+        [
+            ("Via Roma S/N", "Via Roma", "S/N", CivicKey("SNC", "", "")),
+            ("Via Roma S/N/C", "Via Roma", "S/N/C", CivicKey("SNC", "", "")),
+            ("Via Roma 10A/B", "Via Roma", "10A/B", CivicKey("10", "A/B", "")),
+            ("Via Roma 10-12/A", "Via Roma", "10-12/A", CivicKey("10", "12/A", "")),
+            ("Via Torino, 2 - 20123 Milano", "Via Torino", "2", CivicKey("2", "", "")),
+            ("Via Torino 2 - 20123 Milano", "Via Torino", "2", CivicKey("2", "", "")),
+            ("Via Roma nr. 10", "Via Roma", "10", CivicKey("10", "", "")),
+            ("Via Roma nr 10", "Via Roma", "10", CivicKey("10", "", "")),
+            ("Via Roma civico 10", "Via Roma", "10", CivicKey("10", "", "")),
+            ("Via Roma, nr. 10", "Via Roma", "10", CivicKey("10", "", "")),
+            ("Via Roma, civico 10", "Via Roma", "10", CivicKey("10", "", "")),
+        ],
+    )
+    def test_r4a3_r4d6_sn_compound_exponents_hyphen_cap_and_labels(
+        self,
+        raw: str,
+        expected_street: str,
+        expected_civico: str,
+        expected_key: CivicKey,
+    ) -> None:
+        """R4A-3 / R4D-6: S/N, compound exponents, hyphenated CAP paste, nr./civico labels."""
+        parsed = parse_address_and_civico(raw)
+        assert parsed.street == expected_street
+        assert parsed.civico == expected_civico
+        assert parsed.civic_key == expected_key
 
 
 class TestSharedCrossAdapterHelpers:
