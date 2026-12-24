@@ -485,7 +485,7 @@ class TestCheckAddressFiberTool:
         try:
             mocks["istat"].resolve_municipality.return_value = (milano_ref, [], [])
 
-            async def _slow_agcom(*args: Any, **kwargs: Any) -> CivicSourceResult:
+            async def _slow_agcom(*_args: Any, **_kwargs: Any) -> CivicSourceResult:
                 await asyncio.sleep(5.0)
                 raise AssertionError("should have timed out")
 
@@ -659,9 +659,7 @@ class TestGetMunicipalityCoverageTool:
             assert payload["municipality"]["comune"] == "Olbia"
             assert any("090047" in c and "113017" in c for c in payload["caveats"])
             mocks["connetti"].resolve_historic_code.assert_awaited_once_with("090047")
-            mocks["istat"].resolve_by_name_and_region.assert_awaited_once_with(
-                "Olbia", "Sardegna"
-            )
+            mocks["istat"].resolve_by_name_and_region.assert_awaited_once_with("Olbia", "Sardegna")
         finally:
             await service.aclose()
 
@@ -741,10 +739,11 @@ class TestGatherWithBudgetCancellation:
             started.set()
             try:
                 await asyncio.sleep(60.0)
-                return name
             except asyncio.CancelledError:
                 cancelled_flags[name] = True
                 raise
+            else:
+                return name
 
         outer = asyncio.create_task(
             _gather_with_budget(
@@ -761,3 +760,366 @@ class TestGatherWithBudgetCancellation:
             await outer
 
         assert cancelled_flags == {"a": True, "b": True}
+
+
+class TestServerRound2Regressions:
+    async def test_r2a3_all_enabled_civic_sources_error_returns_top_level_error(
+        self,
+        tmp_path: Any,
+        milano_ref: MunicipalityRef,
+    ) -> None:
+        """R2A-3: top-level status='error' when all non-skipped civic sources error."""
+        service, mocks = _make_fake_service(tmp_path)
+        try:
+            mocks["istat"].resolve_municipality.return_value = (milano_ref, [], [])
+            mocks["aruba"].check_address.return_value = CivicSourceResult(
+                source="aruba_live",
+                source_kind="live_commercial",
+                status="error",
+                error="Aruba 503",
+            )
+            mocks["agcom"].check_address.return_value = CivicSourceResult(
+                source="agcom_visura_20m",
+                source_kind="institutional_grid_20m",
+                status="error",
+                error="AGCOM 503",
+            )
+            mocks["connetti"].check_address.return_value = CivicSourceResult(
+                source="connetti_pnrr_1g",
+                source_kind="pnrr_plan",
+                status="error",
+                error="Connetti 503",
+            )
+
+            resp_all = await service.check_address_fiber("Milano", "Via Torino", "2")
+            assert resp_all.status == "error"
+
+            resp_inst = await service.check_address_fiber(
+                "Milano", "Via Torino", "2", include_live_check=False
+            )
+            assert resp_inst.sources["aruba_live"].status == "skipped"
+            assert resp_inst.status == "error"
+        finally:
+            await service.aclose()
+
+    async def test_r2a3_all_enabled_municipal_sources_error_returns_top_level_error(
+        self,
+        tmp_path: Any,
+        milano_ref: MunicipalityRef,
+    ) -> None:
+        """R2A-3: top-level status='error' when all non-skipped municipal sources error."""
+        service, mocks = _make_fake_service(tmp_path)
+        try:
+            mocks["istat"].resolve_municipality.return_value = (milano_ref, [], [])
+            mocks["agcom"].get_municipality_stats.return_value = AgcomMunicipalStats(
+                status="error", error="AGCOM down"
+            )
+            mocks["connetti"].get_municipality_stats.return_value = (
+                ConnettiMunicipalStats(status="error", error="Connetti down"),
+                None,
+            )
+            mocks["bul"].get_municipality_stats.return_value = BulMunicipalStats(
+                status="error", error="BUL down"
+            )
+
+            resp_all = await service.get_municipality_coverage("Milano")
+            assert resp_all.status == "error"
+
+            resp_no_bul = await service.get_municipality_coverage(
+                "Milano", include_bul_details=False
+            )
+            assert resp_no_bul.bul is not None
+            assert resp_no_bul.bul.status == "skipped"
+            assert resp_no_bul.status == "error"
+        finally:
+            await service.aclose()
+
+    async def test_r2a5_dedicated_civic_caches_for_agcom_and_aruba(
+        self,
+        tmp_path: Any,
+    ) -> None:
+        """R2A-5: AgcomClient and ArubaClient get dedicated TTLLRUCache instances by default."""
+        service = FibraItaliaService(disk_cache=DiskCache(tmp_path / "cache"))
+        try:
+            assert service.agcom_civic_cache is not service.aruba_civic_cache
+            assert service.agcom._civic_cache is service.agcom_civic_cache
+            assert service.aruba._civic_cache is service.aruba_civic_cache
+        finally:
+            await service.aclose()
+
+    async def test_r2a10_tools_expose_readonly_annotations_and_debug_log_level(
+        self,
+        tmp_path: Any,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """R2A-10 & R2C-9: ToolAnnotations on both tools and FIBRA_ITALIA_DEBUG log_level."""
+        import fibra_italia_mcp.server as server_mod
+
+        monkeypatch.setenv("FIBRA_ITALIA_DEBUG", "true")
+        service, _ = _make_fake_service(tmp_path)
+        try:
+            mcp_server = create_mcp_server(service=service)
+            tools = await mcp_server.list_tools()
+            for tool in tools:
+                assert tool.annotations is not None
+                ann = tool.annotations.model_dump(by_alias=True)
+                assert ann["readOnlyHint"] is True
+                assert ann["destructiveHint"] is False
+                assert ann["idempotentHint"] is True
+                assert ann["openWorldHint"] is True
+
+            # Verify log_level="DEBUG" is passed and preserved across mcp 1.x fallback
+            captured_calls: list[dict[str, Any]] = []
+            real_fastmcp = server_mod.FastMCP
+
+            def _capturing_fastmcp(*args: Any, **kwargs: Any) -> Any:
+                captured_calls.append(dict(kwargs))
+                if "version" in kwargs:
+                    raise TypeError("unexpected keyword argument 'version'")
+                return real_fastmcp(*args, **kwargs)
+
+            monkeypatch.setattr(server_mod, "FastMCP", _capturing_fastmcp)
+            create_mcp_server(service=service)
+            assert len(captured_calls) == 2
+            assert captured_calls[0]["log_level"] == "DEBUG"
+            assert captured_calls[1]["log_level"] == "DEBUG"
+
+            captured_calls.clear()
+            monkeypatch.delenv("FIBRA_ITALIA_DEBUG", raising=False)
+            create_mcp_server(service=service)
+            assert captured_calls[0]["log_level"] == "WARNING"
+            assert captured_calls[1]["log_level"] == "WARNING"
+        finally:
+            await service.aclose()
+
+    async def test_r2a13_shared_deadline_carries_over_from_resolve_to_sources(
+        self,
+        tmp_path: Any,
+        milano_ref: MunicipalityRef,
+    ) -> None:
+        """R2A-13: source fan-out receives remaining budget after _resolve_municipality."""
+        service, mocks = _make_fake_service(tmp_path, civic_timeout_seconds=0.12)
+        try:
+
+            async def _slow_resolve(*_args: Any, **_kwargs: Any) -> Any:
+                await asyncio.sleep(0.07)
+                return (milano_ref, [], [])
+
+            async def _slow_source(*_args: Any, **_kwargs: Any) -> CivicSourceResult:
+                await asyncio.sleep(0.09)
+                return CivicSourceResult(
+                    source="agcom_visura_20m",
+                    source_kind="institutional_grid_20m",
+                    status="ok",
+                )
+
+            mocks["istat"].resolve_municipality.side_effect = _slow_resolve
+            mocks["agcom"].check_address.side_effect = _slow_source
+            mocks["aruba"].check_address.return_value = CivicSourceResult(
+                source="aruba_live",
+                source_kind="live_commercial",
+                status="ok",
+                ftth_status="available",
+                best_technology="FTTH",
+                wholesalers=["Open Fiber"],
+            )
+            mocks["connetti"].check_address.return_value = CivicSourceResult(
+                source="connetti_pnrr_1g",
+                source_kind="pnrr_plan",
+                status="not_found",
+            )
+
+            resp = await service.check_address_fiber("Milano", "Via Torino", "2")
+            assert resp.status == "ok"
+            # AGCOM slept 0.09s > ~0.05s remaining budget, so it must time out
+            assert resp.sources["agcom_visura_20m"].status == "error"
+            assert "timed out" in (resp.sources["agcom_visura_20m"].error or "").lower()
+            assert resp.sources["aruba_live"].status == "ok"
+        finally:
+            await service.aclose()
+
+    async def test_r2a13_gather_with_budget_handles_self_cancelled_task(self) -> None:
+        """R2A-13: internally cancelled child task maps to error without discarding siblings."""
+
+        async def _self_cancel() -> str:
+            task = asyncio.current_task()
+            assert task is not None
+            task.cancel()
+            await asyncio.sleep(0)
+            return "unreachable"
+
+        async def _fast_ok() -> str:
+            return "completed"
+
+        outcomes = await _gather_with_budget(
+            {"cancelled": _self_cancel(), "ok": _fast_ok()},
+            timeout=2.0,
+        )
+        assert outcomes["ok"] == ("completed", None)
+        assert outcomes["cancelled"][0] is None
+        assert outcomes["cancelled"][1] is not None
+
+    async def test_r2a13_municipality_resolution_respects_deadline_and_timeout(
+        self,
+        tmp_path: Any,
+        milano_ref: MunicipalityRef,
+    ) -> None:
+        """R2A-13: shared deadline covers _resolve_municipality + source fan-out."""
+        service, mocks = _make_fake_service(
+            tmp_path,
+            civic_timeout_seconds=0.05,
+            municipal_timeout_seconds=0.05,
+        )
+        try:
+
+            async def _slow_resolve(*_args: Any, **_kwargs: Any) -> Any:
+                await asyncio.sleep(2.0)
+                return (milano_ref, [], [])
+
+            mocks["istat"].resolve_municipality.side_effect = _slow_resolve
+
+            civic_resp = await service.check_address_fiber("Milano", "Via Torino", "2")
+            assert civic_resp.status == "error"
+            assert any("timed out" in c.lower() for c in civic_resp.caveats)
+
+            muni_resp = await service.get_municipality_coverage("Milano")
+            assert muni_resp.status == "error"
+            assert any("timed out" in c.lower() for c in muni_resp.caveats)
+        finally:
+            await service.aclose()
+
+    async def test_r2a13_not_found_caveat_not_suppressed_by_stale_cache_caveat(
+        self,
+        tmp_path: Any,
+    ) -> None:
+        """R2A-13: stale-cache caveat from ISTAT must not suppress municipality not-found caveat."""
+        service, mocks = _make_fake_service(tmp_path)
+        try:
+            mocks["istat"].resolve_municipality.return_value = (
+                None,
+                [],
+                ["ISTAT anagrafica served from stale cache (age=120s)."],
+            )
+
+            resp = await service.check_address_fiber("Mestre", "Via Piave", "10")
+            assert resp.status == "not_found"
+            assert any("stale cache" in c.lower() for c in resp.caveats)
+            assert any("was not found in istat" in c.lower() for c in resp.caveats)
+        finally:
+            await service.aclose()
+
+    async def test_r2a14_historic_istat_ascii_digits_and_4_to_6_len(
+        self,
+        tmp_path: Any,
+        olbia_ref: MunicipalityRef,
+    ) -> None:
+        """R2A-14: historic ISTAT fallback requires ASCII digits with length 4..6."""
+        service, mocks = _make_fake_service(tmp_path)
+        try:
+            mocks["istat"].resolve_municipality.return_value = (None, [], [])
+            mocks["connetti"].resolve_historic_code.return_value = ("Olbia", "Sardegna")
+            mocks["istat"].resolve_by_name_and_region.return_value = olbia_ref
+            mocks["agcom"].get_municipality_stats.return_value = AgcomMunicipalStats(status="ok")
+            mocks["connetti"].get_municipality_stats.return_value = (
+                ConnettiMunicipalStats(status="ok"),
+                "1001",
+            )
+            mocks["bul"].get_municipality_stats.return_value = BulMunicipalStats(status="ok")
+
+            # 4-digit ASCII code triggers historic fallback
+            resp_4 = await service.get_municipality_coverage("1001")
+            assert resp_4.status == "ok"
+            mocks["connetti"].resolve_historic_code.assert_awaited_once_with("1001")
+
+            # Non-ASCII superscript digits must NOT trigger historic fallback
+            mocks["connetti"].resolve_historic_code.reset_mock()
+            resp_non_ascii = await service.get_municipality_coverage("¹²³⁴⁵")
+            assert resp_non_ascii.status == "not_found"
+            mocks["connetti"].resolve_historic_code.assert_not_awaited()
+        finally:
+            await service.aclose()
+
+    @pytest.mark.parametrize(
+        ("comune", "indirizzo", "civico", "provincia"),
+        [
+            ("A" * 257, "Via Torino", "2", None),
+            ("Milano", "Via " + "A" * 255, "2", None),
+            ("Milano", "Via Torino", "1" * 65, None),
+            ("Milano", "Via Torino", "2", "M" * 65),
+            ("Milano", "Via", "10", None),
+            ("Milano", ",", "10", None),
+        ],
+    )
+    async def test_r2a14_invalid_input_rejects_overlong_and_empty_body_streets(
+        self,
+        tmp_path: Any,
+        comune: str,
+        indirizzo: str,
+        civico: str | None,
+        provincia: str | None,
+    ) -> None:
+        """R2A-14: reject overlong parameters and streets with empty street_body_tokens."""
+        service, mocks = _make_fake_service(tmp_path)
+        try:
+            resp = await service.check_address_fiber(
+                comune=comune,
+                indirizzo=indirizzo,
+                civico=civico,
+                provincia=provincia,
+            )
+            assert resp.status == "invalid_input"
+            mocks["istat"].resolve_municipality.assert_not_called()
+        finally:
+            await service.aclose()
+
+    @pytest.mark.parametrize(
+        ("comune", "provincia"),
+        [
+            ("A" * 257, None),
+            ("Milano", "M" * 65),
+        ],
+    )
+    async def test_r2a14_municipality_coverage_rejects_overlong_inputs(
+        self,
+        tmp_path: Any,
+        comune: str,
+        provincia: str | None,
+    ) -> None:
+        """R2A-14: get_municipality_coverage rejects overlong comune/provincia."""
+        service, mocks = _make_fake_service(tmp_path)
+        try:
+            resp = await service.get_municipality_coverage(comune=comune, provincia=provincia)
+            assert resp.status == "invalid_input"
+            mocks["istat"].resolve_municipality.assert_not_called()
+        finally:
+            await service.aclose()
+
+    async def test_r2cr3_valid_comune_wrong_provincia_does_not_append_not_found_in_istat(
+        self,
+        tmp_path: Any,
+    ) -> None:
+        """R2-CR3: Milano with wrong provincia='TO' keeps provincia mismatch caveat only."""
+        service, mocks = _make_fake_service(tmp_path)
+        try:
+            mocks["istat"].resolve_municipality.return_value = (
+                None,
+                [],
+                ["No municipality named 'Milano' matched provincia 'TO'."],
+            )
+
+            addr_resp = await service.check_address_fiber(
+                comune="Milano",
+                indirizzo="Via Torino",
+                civico="2",
+                provincia="TO",
+            )
+            assert addr_resp.status == "not_found"
+            assert any("matched provincia" in c.lower() for c in addr_resp.caveats)
+            assert not any("was not found in istat" in c.lower() for c in addr_resp.caveats)
+
+            muni_resp = await service.get_municipality_coverage(comune="Milano", provincia="TO")
+            assert muni_resp.status == "not_found"
+            assert any("matched provincia" in c.lower() for c in muni_resp.caveats)
+            assert not any("was not found in istat" in c.lower() for c in muni_resp.caveats)
+        finally:
+            await service.aclose()

@@ -6,22 +6,17 @@ All logging is routed strictly to stderr so stdout carries only MCP JSON-RPC fra
 from __future__ import annotations
 
 import logging
-import os
 import sys
+
+from fibra_italia_mcp.normalization import is_env_truthy
 
 
 def configure_stderr_logging() -> None:
     """Configure root logging exclusively on stderr."""
-    debug_enabled = os.environ.get("FIBRA_ITALIA_DEBUG", "").strip().lower() in {
-        "1",
-        "true",
-        "yes",
-    }
+    debug_enabled = is_env_truthy("FIBRA_ITALIA_DEBUG")
     level = logging.DEBUG if debug_enabled else logging.WARNING
     handler = logging.StreamHandler(sys.stderr)
-    handler.setFormatter(
-        logging.Formatter("%(asctime)s %(levelname)s [%(name)s] %(message)s")
-    )
+    handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s [%(name)s] %(message)s"))
     logging.basicConfig(
         level=level,
         handlers=[handler],

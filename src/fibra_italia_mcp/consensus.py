@@ -108,6 +108,7 @@ def compute_consensus(
 
     planned_op = (pnrr.planned_operator or "").strip() or None
     planned_suffix = f" ({planned_op})" if planned_op else ""
+    verdict_planned_op: str | None = None
 
     # Precedence-ordered 16-row decision table (first matching row wins)
     if live_s == "available" and grid_s == "available":
@@ -142,10 +143,17 @@ def compute_consensus(
                 "20m institutional grid reports non-FTTH (possible quarterly update lag vs live "
                 "commercial FTTH)."
             )
-        elif grid.status == "error":
-            caveats.append(
-                "20m institutional grid was unavailable; verdict relies on live commercial check."
-            )
+        elif grid_s == "unknown":
+            if grid.status == "not_found":
+                caveats.append(
+                    "20m institutional grid did not match the address; verdict relies on live "
+                    "commercial check."
+                )
+            else:
+                caveats.append(
+                    "20m institutional grid was unavailable; verdict relies on live commercial "
+                    "check."
+                )
     elif live_s == "unavailable" and pnrr_s == "available":
         # Row 4
         real_sellable_ftth = False
@@ -163,17 +171,14 @@ def compute_consensus(
         ftth_available = "planned"
         confidence = "medium"
         wholesalers = []
+        verdict_planned_op = planned_op
         grid_ops = _format_operator_list(_canonical_wholesalers(grid.wholesalers))
         caveats.append(
             f"Neighbor 20m-grid FTTH ({grid_ops}) is present within the 20m cell, but exact "
             f"civic live check returned {live.best_technology}; PNRR 1G is planned"
             f"{planned_suffix}."
         )
-    elif (
-        live_s == "unavailable"
-        and grid_s == "available"
-        and pnrr_s in {"unavailable", "unknown"}
-    ):
+    elif live_s == "unavailable" and grid_s == "available" and pnrr_s in {"unavailable", "unknown"}:
         # Row 6
         real_sellable_ftth = False
         ftth_available = "no"
@@ -191,14 +196,13 @@ def compute_consensus(
         ftth_available = "planned"
         confidence = "high"
         wholesalers = []
+        verdict_planned_op = planned_op
         caveats.append(
             f"Planned PNRR 1G FTTH{planned_suffix}; current live technology is "
             f"{live.best_technology}."
         )
     elif (
-        live_s == "unavailable"
-        and grid_s == "unavailable"
-        and pnrr_s in {"unavailable", "unknown"}
+        live_s == "unavailable" and grid_s == "unavailable" and pnrr_s in {"unavailable", "unknown"}
     ):
         # Row 8
         real_sellable_ftth = False
@@ -234,6 +238,13 @@ def compute_consensus(
             "Live commercial check not available; 20m institutional grid has 20m spatial "
             "uncertainty."
         )
+        if pnrr_s == "planned":
+            verdict_planned_op = planned_op
+            caveats.append(
+                f"PNRR Italia a 1 Giga marks this exact civic address as still planned"
+                f"{planned_suffix}; the 20m institutional grid FTTH may refer to an adjacent "
+                f"building."
+            )
     elif pnrr_s == "available":
         # Row 12 (live_s == "unknown" and grid_s != "available")
         real_sellable_ftth = None
@@ -249,6 +260,7 @@ def compute_consensus(
         ftth_available = "planned"
         confidence = "medium"
         wholesalers = []
+        verdict_planned_op = planned_op
         caveats.append(
             f"Live commercial check not available; PNRR 1G FTTH is planned{planned_suffix}."
         )
@@ -277,7 +289,11 @@ def compute_consensus(
         ftth_available = "unknown"
         confidence = "low"
         wholesalers = []
-        caveats.append("No source matched the address.")
+        queried = [src for src in (live, grid, pnrr) if src.status != "skipped"]
+        if queried and all(src.status == "error" for src in queried):
+            caveats.append("All queried coverage sources failed or timed out.")
+        else:
+            caveats.append("No source matched the address.")
 
     best_technology: Technology = (
         "FTTH" if ftth_available == "yes" else _resolve_non_ftth_technology(live, grid)
@@ -297,7 +313,7 @@ def compute_consensus(
         confidence=confidence,
         best_technology=best_technology,
         wholesalers=wholesalers,
-        planned_operator=planned_op if ftth_available == "planned" else None,
+        planned_operator=verdict_planned_op,
         max_download_mbps=max_down,
         max_upload_mbps=max_up,
         estimated_download_mbps=est_down,

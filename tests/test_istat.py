@@ -348,13 +348,17 @@ async def test_istat_missing_required_headers_raises_value_error(tmp_path: Path)
                 await repo.resolve_municipality("Milano")
 
 
+def _age_file(path: Path, seconds: float) -> None:
+    old_mtime = os.path.getmtime(path) - seconds
+    os.utime(path, (old_mtime, old_mtime))
+
+
 async def test_istat_frazione_not_found_returns_caveat_and_stale_if_error(tmp_path: Path) -> None:
     xlsx_bytes = _build_istat_xlsx(_sample_rows())
     cache = DiskCache(tmp_path)
     path = cache.put("istat_elenco_comuni.xlsx", xlsx_bytes)
     # Age cache entry beyond 7d TTL to trigger stale-if-error
-    old_mtime = os.path.getmtime(path) - (8 * 24 * 3600)
-    os.utime(path, (old_mtime, old_mtime))
+    _age_file(path, 8 * 24 * 3600)
 
     with respx.mock(assert_all_called=True) as mock:
         mock.get(ISTAT_XLSX_URL).mock(return_value=httpx.Response(503))
@@ -445,8 +449,7 @@ async def test_istat_invalid_payload_does_not_poison_cache_and_uses_stale_if_err
     valid_xlsx = _build_istat_xlsx(_sample_rows())
     cache = DiskCache(tmp_path)
     path = cache.put("istat_elenco_comuni.xlsx", valid_xlsx)
-    old_mtime = os.path.getmtime(path) - (8 * 24 * 3600)
-    os.utime(path, (old_mtime, old_mtime))
+    _age_file(path, 8 * 24 * 3600)
 
     oversized = b"\x00" * (MAX_XLSX_UNCOMPRESSED_BYTES + 1024)
     bomb_bytes = _make_zip_bytes({"xl/worksheets/sheet1.xml": oversized})
@@ -481,6 +484,192 @@ async def test_istat_invalid_payload_does_not_poison_cache_and_uses_stale_if_err
         )
         async with create_stateless_client() as client:
             repo = IstatRepository(client, cold_cache)
-            with pytest.raises(ValueError):
+            with pytest.raises(ValueError, match="Invalid ISTAT XLSX"):
                 await repo.resolve_municipality("Milano")
     assert cold_cache.get("istat_elenco_comuni.xlsx", 3600) is None
+
+
+async def test_istat_bilingual_provincia_matching(tmp_path: Path) -> None:
+    """R2B-5: bilingual province names match either Italian or foreign segment."""
+    rows = [
+        *_sample_rows(),
+        [
+            "02",
+            "007",
+            "007",
+            "003",
+            "007003",
+            "Aosta/Aoste",
+            "Aosta",
+            "Aoste",
+            1,
+            "Nord-ovest",
+            "Valle d'Aosta/Vallée d'Aoste",
+            "Valle d'Aosta/Vallée d'Aoste",
+            1,
+            1,
+            "AO",
+            7003,
+            "A326",
+        ],
+    ]
+    xlsx_bytes = _build_istat_xlsx(rows)
+    with respx.mock(assert_all_called=True) as mock:
+        mock.get(ISTAT_XLSX_URL).mock(return_value=httpx.Response(200, content=xlsx_bytes))
+        async with create_stateless_client() as client:
+            repo = IstatRepository(client, DiskCache(tmp_path))
+
+            bz_it, _, _ = await repo.resolve_municipality("Bolzano", provincia="Bolzano")
+            assert bz_it is not None
+            assert bz_it.codice_istat == "021008"
+
+            bz_de, _, _ = await repo.resolve_municipality("Bolzano", provincia="Bozen")
+            assert bz_de is not None
+            assert bz_de.codice_istat == "021008"
+
+            ao_it, _, _ = await repo.resolve_municipality("Aosta", provincia="Valle d'Aosta")
+            assert ao_it is not None
+            assert ao_it.codice_istat == "007003"
+
+            ao_fr, _, _ = await repo.resolve_municipality("Aosta", provincia="Vallée d'Aoste")
+            assert ao_fr is not None
+            assert ao_fr.codice_istat == "007003"
+
+
+async def test_istat_sardegna_caveat_gated_and_non_ascii_digits_rejected(tmp_path: Path) -> None:
+    """R2B-16: Sardegna matched-sigla caveat only when len(filtered)==1; reject non-ASCII digits."""
+    rows = [
+        *_sample_rows(),
+        # Two synthetic Sardegna homonyms under different 2026 sigle
+        [
+            "20",
+            "113",
+            "113",
+            "099",
+            "113099",
+            "San Giovanni",
+            "San Giovanni",
+            None,
+            5,
+            "Isole",
+            "Sardegna",
+            "Gallura Nord-Est Sardegna",
+            1,
+            0,
+            "OT",
+            113099,
+            "Z001",
+        ],
+        [
+            "20",
+            "119",
+            "119",
+            "099",
+            "119099",
+            "San Giovanni",
+            "San Giovanni",
+            None,
+            5,
+            "Isole",
+            "Sardegna",
+            "Sulcis Iglesiente",
+            1,
+            0,
+            "CI",
+            119099,
+            "Z002",
+        ],
+    ]
+    xlsx_bytes = _build_istat_xlsx(rows)
+    with respx.mock(assert_all_called=True) as mock:
+        mock.get(ISTAT_XLSX_URL).mock(return_value=httpx.Response(200, content=xlsx_bytes))
+        async with create_stateless_client() as client:
+            repo = IstatRepository(client, DiskCache(tmp_path))
+
+            ref, cands, caveats = await repo.resolve_municipality("San Giovanni", provincia="SS")
+            assert ref is None
+            assert len(cands) == 2
+            assert not any("Matched provincia" in c for c in caveats)
+
+            # Non-ASCII digits must NOT be treated as an ISTAT code
+            fullwidth_code = "\uff10\uff11\uff15\uff11\uff14\uff16"
+            fullwidth_ref, _, _ = await repo.resolve_municipality(fullwidth_code)
+            assert fullwidth_ref is None
+            superscript_ref, _, _ = await repo.resolve_municipality("\u00b9\u00b2\u00b3\u00b4")
+            assert superscript_ref is None
+
+
+async def test_istat_cold_fetch_parses_once_and_warm_calls_skip_disk_read(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R2B-12: cold fetch parses XLSX once; warm calls skip DiskCache.get until disk changes."""
+    from fibra_italia_mcp.sources import istat as istat_mod
+
+    xlsx_bytes = _build_istat_xlsx(_sample_rows())
+    parse_calls = 0
+    orig_parse = istat_mod._parse_istat_xlsx
+
+    def _counting_parse(data: bytes, *, validate: bool = True) -> object:
+        nonlocal parse_calls
+        parse_calls += 1
+        return orig_parse(data, validate=validate)
+
+    monkeypatch.setattr(istat_mod, "_parse_istat_xlsx", _counting_parse)
+
+    cache = DiskCache(tmp_path)
+    disk_get_calls = 0
+    orig_get = cache.get
+
+    def _counting_get(key: str, ttl_seconds: float) -> tuple[bytes, bool, float] | None:
+        nonlocal disk_get_calls
+        disk_get_calls += 1
+        return orig_get(key, ttl_seconds)
+
+    monkeypatch.setattr(cache, "get", _counting_get)
+
+    with respx.mock(assert_all_called=True) as mock:
+        mock.get(ISTAT_XLSX_URL).mock(return_value=httpx.Response(200, content=xlsx_bytes))
+        async with create_stateless_client() as client:
+            repo = IstatRepository(client, cache)
+            ref1, _, _ = await repo.resolve_municipality("Milano")
+            assert ref1 is not None
+            assert parse_calls == 1
+
+            disk_reads_after_cold = disk_get_calls
+            ref2, _, _ = await repo.resolve_municipality("Torino")
+            ref3, _, _ = await repo.resolve_municipality("Olbia")
+            assert ref2 is not None
+            assert ref3 is not None
+            # Warm calls must skip reading the multi-MB disk file and skip re-parsing
+            assert disk_get_calls == disk_reads_after_cold
+            assert parse_calls == 1
+
+            # Replacing the file on disk (different size/mtime) triggers clean reload
+            updated_rows = [*_sample_rows()]
+            updated_rows.append(
+                [
+                    "12",
+                    "058",
+                    "058",
+                    "091",
+                    "058091",
+                    "Roma",
+                    "Roma",
+                    None,
+                    3,
+                    "Centro",
+                    "Lazio",
+                    "Roma",
+                    3,
+                    1,
+                    "RM",
+                    58091,
+                    "H501",
+                ]
+            )
+            cache.put("istat_elenco_comuni.xlsx", _build_istat_xlsx(updated_rows))
+            roma, _, _ = await repo.resolve_municipality("Roma")
+            assert roma is not None
+            assert roma.codice_istat == "058091"
+            assert parse_calls == 2

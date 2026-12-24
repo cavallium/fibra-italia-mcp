@@ -2,20 +2,23 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import io
 import logging
 import re
+import time
 import zipfile
 from typing import Any
 
 import httpx
-import openpyxl
+import openpyxl  # type: ignore[import-untyped]
 
 from fibra_italia_mcp.cache import DiskCache
 from fibra_italia_mcp.models import DisambiguationCandidate, MunicipalityRef
 from fibra_italia_mcp.normalization import (
     SARDEGNA_PROV_SIGLE,
+    is_ascii_digits,
     normalize_istat_code,
     normalize_text,
 )
@@ -81,8 +84,7 @@ def validate_xlsx_zip_bytes(
             infos = zf.infolist()
             if len(infos) > max_members:
                 raise ZipBombError(
-                    f"ISTAT XLSX archive has {len(infos)} member entries "
-                    f"(limit: {max_members})"
+                    f"ISTAT XLSX archive has {len(infos)} member entries (limit: {max_members})"
                 )
             total_uncompressed = sum(info.file_size for info in infos)
             if total_uncompressed > max_uncompressed_bytes:
@@ -179,11 +181,11 @@ def _parse_istat_xlsx(
         municipalities: list[MunicipalityRef] = []
         bilingual_entries: list[tuple[str, MunicipalityRef]] = []
         bilingual_idx = col_map.get("bilingual_name")
+        max_idx = max(col_map.values())
 
         for row in row_iter:
             if not row:
                 continue
-            max_idx = max(col_map.values())
             if len(row) <= max_idx:
                 row = tuple(row) + (None,) * (max_idx + 1 - len(row))
 
@@ -200,7 +202,7 @@ def _parse_istat_xlsx(
             raw_reg_code = _cell_to_str(row[col_map["codice_regione"]])
             codice_regione = (
                 raw_reg_code.zfill(2)
-                if raw_reg_code.isdigit() and len(raw_reg_code) <= 2
+                if is_ascii_digits(raw_reg_code) and len(raw_reg_code) <= 2
                 else raw_reg_code
             )
 
@@ -247,6 +249,47 @@ def _to_candidate(ref: MunicipalityRef) -> DisambiguationCandidate:
     )
 
 
+def _provincia_matches(candidate: MunicipalityRef, prov_upper: str, prov_norm: str) -> bool:
+    """Match provincia sigla, full normalized name, or any bilingual '/'-split segment."""
+    if candidate.sigla_provincia.upper() == prov_upper:
+        return True
+    if normalize_text(candidate.provincia) == prov_norm:
+        return True
+    if "/" in candidate.provincia:
+        return prov_norm in [normalize_text(p) for p in candidate.provincia.split("/")]
+    return False
+
+
+def _filter_by_provincia(
+    candidates: list[MunicipalityRef],
+    prov_raw: str,
+    caveats: list[str],
+) -> list[MunicipalityRef]:
+    """Filter municipality candidates by province sigla/name with bounded Sardegna fallback."""
+    prov_upper = prov_raw.upper()
+    prov_norm = normalize_text(prov_raw)
+
+    strict_matches = [c for c in candidates if _provincia_matches(c, prov_upper, prov_norm)]
+    if strict_matches:
+        return strict_matches
+
+    if prov_upper in SARDEGNA_PROV_SIGLE or prov_norm in _SARDEGNA_HISTORIC_PROV_NAMES:
+        sardegna_matches = [
+            c
+            for c in candidates
+            if normalize_text(c.regione) == "sardegna"
+            and c.sigla_provincia.upper() in SARDEGNA_PROV_SIGLE
+        ]
+        if len(sardegna_matches) == 1:
+            caveats.append(
+                f"Matched provincia '{prov_raw}' to 2026 Sardegna province sigla "
+                f"'{sardegna_matches[0].sigla_provincia}' under Sardegna province reform."
+            )
+        return sardegna_matches
+
+    return []
+
+
 class IstatRepository:
     """Loads, caches, indexes, and resolves Italian municipalities from ISTAT XLSX."""
 
@@ -254,6 +297,11 @@ class IstatRepository:
         self._client = client
         self._cache = cache
         self._loaded_digest: bytes | None = None
+        self._loaded_mtime_size: tuple[float, int] | None = None
+        self._loaded_expires_at: float = 0.0
+        self._pending_parsed: (
+            tuple[bytes, tuple[list[MunicipalityRef], list[tuple[str, MunicipalityRef]]]] | None
+        ) = None
         self._by_istat: dict[str, MunicipalityRef] = {}
         self._by_catastale: dict[str, MunicipalityRef] = {}
         self._by_name: dict[str, list[MunicipalityRef]] = {}
@@ -266,13 +314,17 @@ class IstatRepository:
             ISTAT_XLSX_URL,
             max_bytes=MAX_HTTP_BYTES,
         )
-        # Validate archive safety and workbook schema before DiskCache persists bytes
-        validate_xlsx_zip_bytes(raw)
-        _parse_istat_xlsx(raw, validate=False)
+        # Validate archive safety and workbook schema once in worker thread before persisting
+        parsed = await asyncio.to_thread(_parse_istat_xlsx, raw, validate=True)
+        self._pending_parsed = (raw, parsed)
         return raw
 
-    def _rebuild_index(self, data: bytes) -> None:
-        municipalities, bilingual_entries = _parse_istat_xlsx(data)
+    def _apply_parsed_index(
+        self,
+        parsed: tuple[list[MunicipalityRef], list[tuple[str, MunicipalityRef]]],
+        digest: bytes,
+    ) -> None:
+        municipalities, bilingual_entries = parsed
 
         by_istat: dict[str, MunicipalityRef] = {}
         by_catastale: dict[str, MunicipalityRef] = {}
@@ -305,10 +357,15 @@ class IstatRepository:
         self._by_catastale = by_catastale
         self._by_name = by_name
         self._by_bilingual = by_bilingual
-        self._loaded_digest = hashlib.sha256(data).digest()
+        self._loaded_digest = digest
 
     async def ensure_loaded(self) -> list[str]:
         """Ensure the ISTAT index is loaded and return any staleness caveats."""
+        if self._by_istat and time.monotonic() < self._loaded_expires_at:
+            current_stat = await asyncio.to_thread(self._cache.get_mtime_and_size, ISTAT_CACHE_KEY)
+            if current_stat == self._loaded_mtime_size:
+                return []
+
         raw_bytes, is_stale, stale_age = await self._cache.get_or_fetch(
             ISTAT_CACHE_KEY,
             ISTAT_TTL_SECONDS,
@@ -316,7 +373,25 @@ class IstatRepository:
         )
         digest = hashlib.sha256(raw_bytes).digest()
         if self._loaded_digest != digest:
-            self._rebuild_index(raw_bytes)
+            pending = self._pending_parsed
+            if pending is not None and pending[0] is raw_bytes:
+                parsed = pending[1]
+                self._pending_parsed = None
+            else:
+                parsed = await asyncio.to_thread(_parse_istat_xlsx, raw_bytes, validate=True)
+            self._apply_parsed_index(parsed, digest)
+
+        if not is_stale:
+            stat = await asyncio.to_thread(self._cache.get_mtime_and_size, ISTAT_CACHE_KEY)
+            self._loaded_mtime_size = stat
+            if stat is not None:
+                remaining = max(0.0, ISTAT_TTL_SECONDS - max(0.0, time.time() - stat[0]))
+                self._loaded_expires_at = time.monotonic() + remaining
+            else:
+                self._loaded_expires_at = time.monotonic() + ISTAT_TTL_SECONDS
+        else:
+            self._loaded_expires_at = 0.0
+            self._loaded_mtime_size = None
 
         caveats: list[str] = []
         if is_stale:
@@ -362,8 +437,8 @@ class IstatRepository:
         if not raw:
             return None, [], caveats
 
-        # 1. Numeric 4-6 digit ISTAT code
-        if raw.isdigit() and 4 <= len(raw) <= 6:
+        # 1. Numeric 4-6 ASCII digit ISTAT code
+        if is_ascii_digits(raw) and 4 <= len(raw) <= 6:
             ref = self._by_istat.get(normalize_istat_code(raw))
             return ref, [], caveats
 
@@ -384,37 +459,10 @@ class IstatRepository:
 
         if provincia is not None and provincia.strip():
             prov_raw = provincia.strip()
-            prov_upper = prov_raw.upper()
-            prov_norm = normalize_text(prov_raw)
-
-            strict_matches = [
-                c
-                for c in candidates
-                if c.sigla_provincia.upper() == prov_upper
-                or normalize_text(c.provincia) == prov_norm
-            ]
-            if strict_matches:
-                filtered = strict_matches
-            elif prov_upper in SARDEGNA_PROV_SIGLE or prov_norm in _SARDEGNA_HISTORIC_PROV_NAMES:
-                sardegna_matches = [
-                    c
-                    for c in candidates
-                    if normalize_text(c.regione) == "sardegna"
-                    and c.sigla_provincia.upper() in SARDEGNA_PROV_SIGLE
-                ]
-                filtered = sardegna_matches
-                if filtered:
-                    caveats.append(
-                        f"Matched provincia '{prov_raw}' to 2026 Sardegna province sigla "
-                        f"'{filtered[0].sigla_provincia}' under Sardegna province reform."
-                    )
-            else:
-                filtered = []
+            filtered = _filter_by_provincia(candidates, prov_raw, caveats)
 
             if not filtered:
-                caveats.append(
-                    f"No municipality named '{raw}' matched provincia '{prov_raw}'."
-                )
+                caveats.append(f"No municipality named '{raw}' matched provincia '{prov_raw}'.")
                 return None, [], caveats
             if len(filtered) == 1:
                 return filtered[0], [], caveats

@@ -5,10 +5,11 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-import os
+import math
 import re
 from collections.abc import Callable
 from contextlib import AbstractAsyncContextManager
+from dataclasses import dataclass
 from typing import Any
 
 import httpx
@@ -18,6 +19,9 @@ from fibra_italia_mcp.models import CivicSourceResult, MunicipalityRef
 from fibra_italia_mcp.normalization import (
     SARDEGNA_PROV_SIGLE,
     CivicKey,
+    extract_dug_and_body,
+    generate_street_query_variants,
+    is_env_truthy,
     normalize_civico,
     normalize_street,
     normalize_text,
@@ -51,35 +55,40 @@ _POST_HEADERS: dict[str, str] = {
 
 _PROV_SIGLA_RE = re.compile(r"\(([A-Za-z]{2})\)")
 _TRAILING_PROV_RE = re.compile(r"\s*\([A-Za-z]{2}\)\s*$")
-_CANONICAL_DUGS: tuple[str, ...] = (
-    "strada statale",
-    "strada provinciale",
-    "piazzale",
-    "piazzetta",
-    "piazza",
-    "viale",
-    "via",
-    "corso",
-    "largo",
-    "localita",
-    "frazione",
-    "contrada",
-    "borgo",
-    "strada",
-    "vicolo",
-    "salita",
-    "traversa",
-    "lungomare",
-)
+_ITALIAN_THOUSANDS_RE = re.compile(r"^[1-9]\d{0,2}(?:\.\d{3})+(?:,\d+)?$")
 
 _PROVIDER_WHOLESALER_MAP: dict[str, str] = {
     "OF": "Open Fiber",
     "FW": "FiberCop",
 }
+_TECH_RANK: dict[str, int] = {
+    "FTTH": 3,
+    "FTTC": 2,
+    "FWA": 1,
+}
 _XGSPON_10G_ADDON_CODE = "FIBER_ADDON_DOWNLOAD10G_UP2500"
 
 ClientFactory = Callable[..., AbstractAsyncContextManager[httpx.AsyncClient]]
-ArubaCacheKey = tuple[str, str, CivicKey]
+ArubaCacheKey = tuple[str, str, str, CivicKey]
+
+
+@dataclass(frozen=True, slots=True)
+class _ParsedPlan:
+    index: int
+    plan: dict[str, Any]
+    fiber_service: dict[str, Any]
+    raw_tech: str
+    tech_rank: int
+    provider_code: str
+    addon_codes: frozenset[str]
+    max_std_down: float | None
+    max_std_up: float | None
+    max_opt_down: float | None
+    max_opt_up: float | None
+    est_down: float | None
+    est_up: float | None
+    eff_down: float | None
+    eff_up: float | None
 
 
 def _extract_province_sigla(display_name: str) -> str | None:
@@ -89,21 +98,26 @@ def _extract_province_sigla(display_name: str) -> str | None:
     return matches[-1].upper()
 
 
-def _strip_dug_tokens(norm_street: str) -> tuple[str, set[str]]:
-    for dug in _CANONICAL_DUGS:
-        if norm_street == dug:
-            return dug, set()
-        if norm_street.startswith(f"{dug} "):
-            remainder = norm_street[len(dug) + 1 :].strip()
-            return dug, set(remainder.split())
-    return "", set(norm_street.split())
+def _bilingual_name_variants(name: str) -> set[str]:
+    variants: set[str] = set()
+    full = normalize_text(name)
+    if full:
+        variants.add(full)
+    if "/" in name:
+        for part in name.split("/"):
+            norm_part = normalize_text(part)
+            if norm_part:
+                variants.add(norm_part)
+    return variants
 
 
 def _select_city(
     candidates: list[dict[str, Any]],
     municipality: MunicipalityRef,
 ) -> dict[str, Any] | None:
-    target_name = normalize_text(municipality.comune)
+    target_variants = _bilingual_name_variants(municipality.comune)
+    if not target_variants:
+        return None
     target_sigla = municipality.sigla_provincia.strip().upper()
     is_sardegna = normalize_text(municipality.regione) == "sardegna"
 
@@ -122,8 +136,8 @@ def _select_city(
         if not raw_name:
             continue
 
-        norm_name = normalize_text(raw_name)
-        if norm_name != target_name:
+        cand_variants = _bilingual_name_variants(raw_name)
+        if not (target_variants & cand_variants):
             continue
 
         sigla = _extract_province_sigla(display)
@@ -145,7 +159,7 @@ def _select_address(
     target_norm = normalize_street(street)
     if not target_norm:
         return None
-    target_dug, _ = _strip_dug_tokens(target_norm)
+    target_dug, _ = extract_dug_and_body(street)
 
     scored: list[tuple[float, int, int, dict[str, Any]]] = []
     for item in candidates:
@@ -164,7 +178,7 @@ def _select_address(
         score = street_match_score(street, addr_name)
         if score < 0.75:
             continue
-        cand_dug, _ = _strip_dug_tokens(cand_norm)
+        cand_dug, _ = extract_dug_and_body(addr_name)
         dug_match = 1 if (target_dug and target_dug == cand_dug) else 0
         len_penalty = -abs(len(cand_norm.split()) - len(target_norm.split()))
         scored.append((score, dug_match, len_penalty, item))
@@ -183,6 +197,8 @@ def _select_house_number(
     for item in candidates:
         if not isinstance(item, dict):
             continue
+        if item.get("IsRealAddress") is False:
+            continue
         descriptor = item.get("Descriptor")
         raw_name = str(item.get("HouseNumberName") or "").strip()
         if not descriptor or not raw_name:
@@ -193,9 +209,9 @@ def _select_house_number(
             continue
         if cand_key != target_key:
             continue
+        real_rank = 1 if item.get("IsRealAddress") is True else 0
         exact_rank = 1 if bool(item.get("IsExactMatch")) else 0
-        real_rank = 1 if bool(item.get("IsRealAddress", True)) else 0
-        matches.append((exact_rank, real_rank, item))
+        matches.append((real_rank, exact_rank, item))
 
     if not matches:
         return None
@@ -212,23 +228,29 @@ def _to_positive_float(value: Any) -> float | None:
         base = _to_positive_float(raw_val)
         if base is None:
             return None
-        if raw_unit in {"gbps", "gbit/s", "gbit", "g"}:
-            return round(base * 1000.0, 2)
-        if raw_unit in {"kbps", "kbit/s", "kbit", "k"}:
-            return round(base / 1000.0, 4)
+        if raw_unit in {"gbps", "gbit/s", "gbit", "gb/s", "gb", "g"}:
+            scaled = round(base * 1000.0, 2)
+            return scaled if math.isfinite(scaled) and scaled > 0 else None
+        if raw_unit in {"kbps", "kbit/s", "kbit", "kb/s", "kb", "k"}:
+            scaled = round(base / 1000.0, 4)
+            return scaled if math.isfinite(scaled) and scaled > 0 else None
         return base
     if isinstance(value, (int, float)):
         fval = float(value)
-        return fval if fval > 0 else None
+        return fval if math.isfinite(fval) and fval > 0 else None
     if isinstance(value, str):
-        cleaned = value.strip().replace(",", ".")
+        cleaned = value.strip()
         if not cleaned:
             return None
+        if _ITALIAN_THOUSANDS_RE.fullmatch(cleaned):
+            cleaned = cleaned.replace(".", "").replace(",", ".")
+        else:
+            cleaned = cleaned.replace(",", ".")
         try:
             fval = float(cleaned)
         except ValueError:
             return None
-        return fval if fval > 0 else None
+        return fval if math.isfinite(fval) and fval > 0 else None
     return None
 
 
@@ -281,6 +303,55 @@ def _error_result(error_msg: str) -> CivicSourceResult:
     )
 
 
+def _compute_effective_speeds(
+    *,
+    raw_tech: str,
+    addon_codes: set[str] | frozenset[str],
+    max_std_down: float | None,
+    max_std_up: float | None,
+    max_opt_down: float | None,
+    max_opt_up: float | None,
+) -> tuple[float | None, float | None]:
+    if raw_tech == "FTTH" and _XGSPON_10G_ADDON_CODE in addon_codes:
+        eff_down: float | None = max(
+            max_opt_down or 0.0,
+            max_std_down or 0.0,
+            10000.0,
+        )
+        eff_up: float | None = max_opt_up if max_opt_up is not None else 2500.0
+        return eff_down, eff_up
+    if max_opt_down is not None and max_opt_down > (max_std_down or 0.0):
+        return max_opt_down, (max_opt_up if max_opt_up is not None else max_std_up)
+    return max_std_down, max_std_up
+
+
+def _build_street_query_terms(street: str) -> list[str]:
+    terms: list[str] = []
+    seen: set[str] = set()
+    raw = street.strip()
+    for candidate in [raw, *generate_street_query_variants(street)]:
+        cleaned = candidate.strip()
+        key = cleaned.casefold()
+        if cleaned and key not in seen:
+            seen.add(key)
+            terms.append(cleaned)
+    return terms
+
+
+def _build_city_query_terms(comune: str) -> list[str]:
+    terms: list[str] = []
+    seen: set[str] = set()
+    candidates = [comune.strip()]
+    if "/" in comune:
+        candidates.extend(part.strip() for part in comune.split("/"))
+    for candidate in candidates:
+        key = candidate.casefold()
+        if candidate and key not in seen:
+            seen.add(key)
+            terms.append(candidate)
+    return terms
+
+
 class ArubaClient:
     """Isolated-session client for the 5-step Aruba Connectivity civic lookup."""
 
@@ -313,6 +384,7 @@ class ArubaClient:
             return _error_result(f"Invalid civic number: {exc}")
 
         cache_key: ArubaCacheKey = (
+            "aruba",
             municipality.codice_istat,
             normalize_street(street),
             target_civic_key,
@@ -357,12 +429,7 @@ class ArubaClient:
         category: str,
         detail: str,
     ) -> None:
-        debug_enabled = os.environ.get("FIBRA_ITALIA_DEBUG", "").strip().lower() in {
-            "1",
-            "true",
-            "yes",
-        }
-        if debug_enabled:
+        if is_env_truthy("FIBRA_ITALIA_DEBUG"):
             logger.warning(
                 "Aruba lookup error for ISTAT %s (%s): %s [%s]",
                 municipality.codice_istat,
@@ -395,20 +462,24 @@ class ArubaClient:
             headers=_INIT_HEADERS,
         )
 
-        # Step 2: Resolve municipality in Aruba catalog
-        cities_raw = await fetch_bytes_limited(
-            client,
-            "GET",
-            f"{ARUBA_API_BASE}/GetCities",
-            max_bytes=MAX_HTTP_BYTES,
-            params={"term": municipality.comune},
-            headers=_API_HEADERS,
-        )
-        cities_data = _parse_json_bytes(cities_raw, "GetCities")
-        if not isinstance(cities_data, list):
-            raise ValueError("Expected list from Aruba GetCities")
+        # Step 2: Resolve municipality in Aruba catalog (with bilingual slash-split retry)
+        selected_city: dict[str, Any] | None = None
+        for city_term in _build_city_query_terms(municipality.comune):
+            cities_raw = await fetch_bytes_limited(
+                client,
+                "GET",
+                f"{ARUBA_API_BASE}/GetCities",
+                max_bytes=MAX_HTTP_BYTES,
+                params={"term": city_term},
+                headers=_API_HEADERS,
+            )
+            cities_data = _parse_json_bytes(cities_raw, "GetCities")
+            if not isinstance(cities_data, list):
+                raise TypeError("Expected list from Aruba GetCities")
+            selected_city = _select_city(cities_data, municipality)
+            if selected_city is not None:
+                break
 
-        selected_city = _select_city(cities_data, municipality)
         if selected_city is None:
             return _not_found_result(
                 f"Aruba did not match municipality {municipality.comune} "
@@ -416,25 +487,29 @@ class ArubaClient:
             )
         city_code = str(selected_city["CityCode"]).strip()
 
-        # Step 3: Resolve street address
-        addresses_raw = await fetch_bytes_limited(
-            client,
-            "GET",
-            f"{ARUBA_API_BASE}/GetAddresses",
-            max_bytes=MAX_HTTP_BYTES,
-            params={"term": street.strip(), "cityCode": city_code},
-            headers=_API_HEADERS,
-        )
-        addresses_data = _parse_json_bytes(addresses_raw, "GetAddresses")
-        if not isinstance(addresses_data, list):
-            raise ValueError("Expected list from Aruba GetAddresses")
+        # Step 3: Resolve street address (retrying normalized/preposition/numeral variants)
+        selected_addr: dict[str, Any] | None = None
+        for street_term in _build_street_query_terms(street):
+            addresses_raw = await fetch_bytes_limited(
+                client,
+                "GET",
+                f"{ARUBA_API_BASE}/GetAddresses",
+                max_bytes=MAX_HTTP_BYTES,
+                params={"term": street_term, "cityCode": city_code},
+                headers=_API_HEADERS,
+            )
+            addresses_data = _parse_json_bytes(addresses_raw, "GetAddresses")
+            if not isinstance(addresses_data, list):
+                raise TypeError("Expected list from Aruba GetAddresses")
+            selected_addr = _select_address(addresses_data, street)
+            if selected_addr is not None:
+                break
 
-        selected_addr = _select_address(addresses_data, street)
         if selected_addr is None:
             return _not_found_result("Aruba did not match the requested street in this city.")
         address_code = str(selected_addr["AddressCode"]).strip()
 
-        # Step 4: Resolve exact house number (strict 3-tuple CivicKey match)
+        # Step 4: Resolve exact house number (strict 3-tuple CivicKey match, real addresses only)
         civico_query = civico.strip()
         houses_raw = await fetch_bytes_limited(
             client,
@@ -446,9 +521,10 @@ class ArubaClient:
         )
         houses_data = _parse_json_bytes(houses_raw, "GetHouseNumbers")
         if not isinstance(houses_data, list):
-            raise ValueError("Expected list from Aruba GetHouseNumbers")
+            raise TypeError("Expected list from Aruba GetHouseNumbers")
 
-        if not houses_data and target_civic_key.base_number != civico_query:
+        selected_house = _select_house_number(houses_data, target_civic_key)
+        if selected_house is None and target_civic_key.base_number != civico_query:
             houses_raw = await fetch_bytes_limited(
                 client,
                 "GET",
@@ -459,9 +535,9 @@ class ArubaClient:
             )
             houses_data = _parse_json_bytes(houses_raw, "GetHouseNumbers")
             if not isinstance(houses_data, list):
-                raise ValueError("Expected list from Aruba GetHouseNumbers")
+                raise TypeError("Expected list from Aruba GetHouseNumbers")
+            selected_house = _select_house_number(houses_data, target_civic_key)
 
-        selected_house = _select_house_number(houses_data, target_civic_key)
         if selected_house is None:
             return _not_found_result(
                 "Aruba did not find an exact civic number match (base/exponent/color)."
@@ -486,10 +562,32 @@ class ArubaClient:
         )
         availability = _parse_json_bytes(avail_raw, "GetAddressNumberAvailability")
         if not isinstance(availability, dict):
-            raise ValueError("Expected object from Aruba GetAddressNumberAvailability")
+            raise TypeError("Expected object from Aruba GetAddressNumberAvailability")
 
         is_available = bool(availability.get("IsAvailable"))
         if not is_available:
+            is_on_pianeta_fibra = availability.get("IsOnPianetaFibra") is True
+            if is_on_pianeta_fibra:
+                return CivicSourceResult(
+                    source="aruba_live",
+                    source_kind="live_commercial",
+                    status="ok",
+                    ftth_status="unknown",
+                    best_technology="UNKNOWN",
+                    wholesalers=[],
+                    egon_id=egon_id,
+                    caveats=[
+                        "Aruba does not sell directly on this circuit and redirects to "
+                        "Pianeta Fibra; commercial FTTH availability cannot be ruled out "
+                        "from Aruba alone."
+                    ],
+                    details={
+                        "is_available": False,
+                        "technology_code": availability.get("TechnologyCode"),
+                        "is_on_pianeta_fibra": True,
+                        "pianeta_fibra_offer_code": availability.get("PianetaFibraOfferCode"),
+                    },
+                )
             return CivicSourceResult(
                 source="aruba_live",
                 source_kind="live_commercial",
@@ -519,7 +617,7 @@ class ArubaClient:
             )
             parsed_catalog = _parse_json_bytes(catalog_raw, "GetCatalog")
             if not isinstance(parsed_catalog, dict):
-                raise ValueError("Expected object from Aruba GetCatalog")
+                raise TypeError("Expected object from Aruba GetCatalog")
             catalog = parsed_catalog
 
         return self._translate_catalog_result(
@@ -535,37 +633,82 @@ class ArubaClient:
         catalog: dict[str, Any],
         egon_id: str | None,
     ) -> CivicSourceResult:
-        plan_configs = catalog.get("PlanConfigurations")
-        first_plan: dict[str, Any] = (
-            plan_configs[0]
-            if isinstance(plan_configs, list)
-            and plan_configs
-            and isinstance(plan_configs[0], dict)
-            else {}
+        raw_plans = catalog.get("PlanConfigurations")
+        plan_dicts: list[dict[str, Any]] = (
+            [p for p in raw_plans if isinstance(p, dict)] if isinstance(raw_plans, list) else []
         )
-        fiber_service: dict[str, Any] = (
-            first_plan.get("FiberService")
-            if isinstance(first_plan.get("FiberService"), dict)
-            else {}
-        )
-        speed_spec: dict[str, Any] = (
-            fiber_service.get("SpeedSpecification")
-            if isinstance(fiber_service.get("SpeedSpecification"), dict)
-            else {}
-        )
+        if not plan_dicts:
+            plan_dicts = [{}]
 
-        addon_codes = _extract_addon_codes(catalog, first_plan, fiber_service)
-        raw_tech = str(
-            fiber_service.get("TechnologyCode") or availability.get("TechnologyCode") or ""
-        ).strip().upper()
-        provider_code = str(fiber_service.get("ProviderCode") or "").strip().upper()
+        parsed_plans: list[_ParsedPlan] = []
+        for idx, plan in enumerate(plan_dicts):
+            raw_fs = plan.get("FiberService")
+            fiber_service: dict[str, Any] = raw_fs if isinstance(raw_fs, dict) else {}
+            raw_ss = fiber_service.get("SpeedSpecification")
+            speed_spec: dict[str, Any] = raw_ss if isinstance(raw_ss, dict) else {}
 
-        max_std_down = _to_positive_float(speed_spec.get("MaxStandardDownload"))
-        max_std_up = _to_positive_float(speed_spec.get("MaxStandardUpload"))
-        max_opt_down = _to_positive_float(speed_spec.get("MaxOptionalDownload"))
-        max_opt_up = _to_positive_float(speed_spec.get("MaxOptionalUpload"))
-        est_down = _to_positive_float(speed_spec.get("EstimatedDownload"))
-        est_up = _to_positive_float(speed_spec.get("EstimatedUpload"))
+            raw_tech = (
+                str(fiber_service.get("TechnologyCode") or availability.get("TechnologyCode") or "")
+                .strip()
+                .upper()
+            )
+            provider_code = str(fiber_service.get("ProviderCode") or "").strip().upper()
+            plan_addons = frozenset(_extract_addon_codes(catalog, plan, fiber_service))
+
+            max_std_down = _to_positive_float(speed_spec.get("MaxStandardDownload"))
+            max_std_up = _to_positive_float(speed_spec.get("MaxStandardUpload"))
+            max_opt_down = _to_positive_float(speed_spec.get("MaxOptionalDownload"))
+            max_opt_up = _to_positive_float(speed_spec.get("MaxOptionalUpload"))
+            est_down = _to_positive_float(speed_spec.get("EstimatedDownload"))
+            est_up = _to_positive_float(speed_spec.get("EstimatedUpload"))
+
+            eff_down, eff_up = _compute_effective_speeds(
+                raw_tech=raw_tech,
+                addon_codes=plan_addons,
+                max_std_down=max_std_down,
+                max_std_up=max_std_up,
+                max_opt_down=max_opt_down,
+                max_opt_up=max_opt_up,
+            )
+
+            parsed_plans.append(
+                _ParsedPlan(
+                    index=idx,
+                    plan=plan,
+                    fiber_service=fiber_service,
+                    raw_tech=raw_tech,
+                    tech_rank=_TECH_RANK.get(raw_tech, 0),
+                    provider_code=provider_code,
+                    addon_codes=plan_addons,
+                    max_std_down=max_std_down,
+                    max_std_up=max_std_up,
+                    max_opt_down=max_opt_down,
+                    max_opt_up=max_opt_up,
+                    est_down=est_down,
+                    est_up=est_up,
+                    eff_down=eff_down,
+                    eff_up=eff_up,
+                )
+            )
+
+        best = max(
+            parsed_plans,
+            key=lambda p: (
+                p.tech_rank,
+                p.eff_down if p.eff_down is not None else -1.0,
+                p.eff_up if p.eff_up is not None else -1.0,
+                -p.index,
+            ),
+        )
+        matching_plans = [p for p in parsed_plans if p.raw_tech == best.raw_tech]
+
+        addon_codes: set[str] = _extract_addon_codes(catalog)
+        for p in matching_plans:
+            addon_codes.update(p.addon_codes)
+
+        fiber_service = best.fiber_service
+        raw_tech = best.raw_tech
+        provider_code = best.provider_code
 
         details: dict[str, Any] = {
             "provider_code": provider_code or None,
@@ -574,37 +717,46 @@ class ArubaClient:
             "cluster_technology_variant_code": fiber_service.get("ClusterTechnologyVariantCode"),
             "availability_area_code": fiber_service.get("AvailabilityAreaCode"),
             "is_on_pianeta_fibra": availability.get("IsOnPianetaFibra"),
-            "standard_download_mbps": max_std_down,
-            "standard_upload_mbps": max_std_up,
-            "optional_download_mbps": max_opt_down,
+            "standard_download_mbps": best.max_std_down,
+            "standard_upload_mbps": best.max_std_up,
+            "optional_download_mbps": best.max_opt_down,
             "available_addons": sorted(addon_codes),
         }
 
         caveats: list[str] = []
         if raw_tech == "FTTH":
-            wholesalers: list[str] = []
-            mapped = _PROVIDER_WHOLESALER_MAP.get(provider_code)
-            if mapped:
-                wholesalers.append(mapped)
-            if provider_code == "FW":
+            wholesalers_set: set[str] = set()
+            unknown_providers: set[str] = set()
+            has_fw_provider = False
+            for p in matching_plans:
+                code = p.provider_code
+                if not code:
+                    continue
+                mapped = _PROVIDER_WHOLESALER_MAP.get(code)
+                if mapped:
+                    wholesalers_set.add(mapped)
+                    if code == "FW":
+                        has_fw_provider = True
+                else:
+                    unknown_providers.add(code)
+
+            wholesalers = sorted(wholesalers_set, key=str.casefold)
+            if has_fw_provider:
+                caveats.append("Aruba FW FTTH uses FiberCop/Fastweb wholesale transport.")
+            for code in sorted(unknown_providers):
                 caveats.append(
-                    "Aruba FW FTTH uses FiberCop/Fastweb wholesale transport."
+                    f"Unrecognized Aruba FTTH provider code '{code}'; "
+                    "wholesale operator could not be mapped."
                 )
 
-            has_xgspon_10g = (
-                (max_opt_down is not None and max_opt_down >= 10000.0)
-                or _XGSPON_10G_ADDON_CODE in addon_codes
+            max_down, max_up = _compute_effective_speeds(
+                raw_tech=raw_tech,
+                addon_codes=addon_codes,
+                max_std_down=best.max_std_down,
+                max_std_up=best.max_std_up,
+                max_opt_down=best.max_opt_down,
+                max_opt_up=best.max_opt_up,
             )
-            if has_xgspon_10g:
-                max_down = (
-                    max_opt_down
-                    if (max_opt_down is not None and max_opt_down >= 10000.0)
-                    else 10000.0
-                )
-                max_up = max_opt_up if max_opt_up is not None else 2500.0
-            else:
-                max_down = max_std_down
-                max_up = max_std_up
 
             return CivicSourceResult(
                 source="aruba_live",
@@ -628,10 +780,10 @@ class ArubaClient:
                 ftth_status="unavailable",
                 best_technology="FTTC",
                 wholesalers=[],
-                max_download_mbps=max_std_down,
-                max_upload_mbps=max_std_up,
-                estimated_download_mbps=est_down,
-                estimated_upload_mbps=est_up,
+                max_download_mbps=best.eff_down,
+                max_upload_mbps=best.eff_up,
+                estimated_download_mbps=best.est_down,
+                estimated_upload_mbps=best.est_up,
                 egon_id=egon_id,
                 caveats=caveats,
                 details=details,
@@ -645,10 +797,10 @@ class ArubaClient:
                 ftth_status="unavailable",
                 best_technology="FWA",
                 wholesalers=[],
-                max_download_mbps=max_std_down,
-                max_upload_mbps=max_std_up,
-                estimated_download_mbps=est_down,
-                estimated_upload_mbps=est_up,
+                max_download_mbps=best.eff_down,
+                max_upload_mbps=best.eff_up,
+                estimated_download_mbps=best.est_down,
+                estimated_upload_mbps=best.est_up,
                 egon_id=egon_id,
                 caveats=caveats,
                 details=details,

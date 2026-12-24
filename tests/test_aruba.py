@@ -18,6 +18,7 @@ from fibra_italia_mcp.normalization import CivicKey
 from fibra_italia_mcp.sources.aruba import (
     ARUBA_API_BASE,
     ARUBA_INIT_URL,
+    ArubaCacheKey,
     ArubaClient,
 )
 
@@ -89,9 +90,7 @@ def _mock_5step_aruba(
             headers={"Set-Cookie": f"cookiesession1={session_cookie}; Path=/"},
         )
     )
-    router.get(f"{ARUBA_API_BASE}/GetCities").mock(
-        return_value=httpx.Response(200, json=cities)
-    )
+    router.get(f"{ARUBA_API_BASE}/GetCities").mock(return_value=httpx.Response(200, json=cities))
     router.get(f"{ARUBA_API_BASE}/GetAddresses").mock(
         return_value=httpx.Response(200, json=addresses)
     )
@@ -807,7 +806,7 @@ class TestArubaMatchingAndSafety:
         async def failing_factory(*, timeout: float = 15.0) -> AsyncIterator[httpx.AsyncClient]:
             nonlocal factory_called
             factory_called = True
-            async with httpx.AsyncClient() as c:
+            async with httpx.AsyncClient(timeout=timeout) as c:
                 yield c
 
         aruba = ArubaClient(
@@ -831,7 +830,7 @@ class TestArubaErrorsAndCaching:
     @pytest.mark.parametrize("status_code", [403, 500])
     async def test_http_error_isolated_and_never_cached(self, status_code: int) -> None:
         respx.get(ARUBA_INIT_URL).mock(return_value=httpx.Response(status_code))
-        cache: TTLLRUCache[tuple[str, str, CivicKey], CivicSourceResult] = TTLLRUCache()
+        cache: TTLLRUCache[ArubaCacheKey, CivicSourceResult] = TTLLRUCache()
         client = ArubaClient(civic_cache=cache)
 
         result = await client.check_address(MILANO, "Via Torino", "2")
@@ -846,7 +845,7 @@ class TestArubaErrorsAndCaching:
     @respx.mock
     async def test_network_timeout_isolated_and_never_cached(self) -> None:
         respx.get(ARUBA_INIT_URL).mock(side_effect=httpx.ReadTimeout("timed out"))
-        cache: TTLLRUCache[tuple[str, str, CivicKey], CivicSourceResult] = TTLLRUCache()
+        cache: TTLLRUCache[ArubaCacheKey, CivicSourceResult] = TTLLRUCache()
         client = ArubaClient(civic_cache=cache)
 
         result = await client.check_address(MILANO, "Via Torino", "2")
@@ -862,7 +861,7 @@ class TestArubaErrorsAndCaching:
         init_route = respx.get(ARUBA_INIT_URL).mock(return_value=httpx.Response(200, text="ok"))
         respx.get(f"{ARUBA_API_BASE}/GetCities").mock(return_value=httpx.Response(200, json=[]))
 
-        cache: TTLLRUCache[tuple[str, str, CivicKey], CivicSourceResult] = TTLLRUCache()
+        cache: TTLLRUCache[ArubaCacheKey, CivicSourceResult] = TTLLRUCache()
         client = ArubaClient(civic_cache=cache)
 
         r1 = await client.check_address(MILANO, "Via Torino", "2")
@@ -879,7 +878,7 @@ class TestArubaErrorsAndCaching:
         respx.get(f"{ARUBA_API_BASE}/GetCities").mock(
             return_value=httpx.Response(200, text="<html>Unexpected HTML</html>")
         )
-        cache: TTLLRUCache[tuple[str, str, CivicKey], CivicSourceResult] = TTLLRUCache()
+        cache: TTLLRUCache[ArubaCacheKey, CivicSourceResult] = TTLLRUCache()
         client = ArubaClient(civic_cache=cache)
 
         result = await client.check_address(MILANO, "Via Torino", "2")
@@ -1110,3 +1109,581 @@ class TestArubaErrorsAndCaching:
 
         assert result.status == "error"
         assert any("Milano" in rec.message and "HTTP 503" in rec.message for rec in caplog.records)
+
+
+BOLZANO = MunicipalityRef(
+    codice_istat="021008",
+    comune="Bolzano/Bozen",
+    provincia="Bolzano/Bozen",
+    sigla_provincia="BZ",
+    regione="Trentino-Alto Adige/Südtirol",
+    codice_regione="04",
+    codice_catastale="A952",
+)
+
+FIRENZE = MunicipalityRef(
+    codice_istat="048017",
+    comune="Firenze",
+    provincia="Firenze",
+    sigla_provincia="FI",
+    regione="Toscana",
+    codice_regione="09",
+    codice_catastale="D612",
+)
+
+
+class TestArubaRound2Regressions:
+    @respx.mock
+    async def test_r2b3_synthetic_is_real_address_false_returns_not_found(self) -> None:
+        """R2B-3: synthetic IsRealAddress=False house numbers must be rejected as not_found."""
+        respx.get(ARUBA_INIT_URL).mock(return_value=httpx.Response(200, text="ok"))
+        respx.get(f"{ARUBA_API_BASE}/GetCities").mock(
+            return_value=httpx.Response(
+                200,
+                json=[
+                    {
+                        "CityCode": "15146",
+                        "CityName": "MILANO",
+                        "CityNameDisplay": "MILANO (MI)",
+                    }
+                ],
+            )
+        )
+        respx.get(f"{ARUBA_API_BASE}/GetAddresses").mock(
+            return_value=httpx.Response(
+                200,
+                json=[
+                    {
+                        "AddressCode": "ADDR_1",
+                        "AddressName": "VIA TORINO",
+                        "Descriptor": "SD_1",
+                    }
+                ],
+            )
+        )
+        respx.get(f"{ARUBA_API_BASE}/GetHouseNumbers").mock(
+            return_value=httpx.Response(
+                200,
+                json=[
+                    {
+                        "HouseNumberCode": "SYNTH_999",
+                        "HouseNumberName": "999",
+                        "IsExactMatch": True,
+                        "IsRealAddress": False,
+                        "Descriptor": "NUM_SYNTH_999",
+                    }
+                ],
+            )
+        )
+        avail_route = respx.post(f"{ARUBA_API_BASE}/GetAddressNumberAvailability").mock(
+            return_value=httpx.Response(200, json={"IsAvailable": False})
+        )
+
+        client = ArubaClient()
+        result = await client.check_address(MILANO, "Via Torino", "999")
+
+        assert result.status == "not_found"
+        assert result.ftth_status == "unknown"
+        assert result.best_technology == "UNKNOWN"
+        assert not avail_route.called
+
+    def test_r2b3_select_house_number_ranks_real_ahead_of_exact(self) -> None:
+        """R2B-3: real_rank must outrank exact_rank and drop explicit IsRealAddress=False."""
+        from fibra_italia_mcp.sources.aruba import _select_house_number
+
+        candidates: list[dict[str, Any]] = [
+            {
+                "HouseNumberCode": "SYNTH",
+                "HouseNumberName": "10",
+                "IsExactMatch": True,
+                "IsRealAddress": False,
+                "Descriptor": "D_SYNTH",
+            },
+            {
+                "HouseNumberCode": "UNSPEC",
+                "HouseNumberName": "10",
+                "IsExactMatch": True,
+                "Descriptor": "D_UNSPEC",
+            },
+            {
+                "HouseNumberCode": "REAL",
+                "HouseNumberName": "10",
+                "IsExactMatch": False,
+                "IsRealAddress": True,
+                "Descriptor": "D_REAL",
+            },
+        ]
+        selected = _select_house_number(candidates, CivicKey("10", "", ""))
+        assert selected is not None
+        assert selected["HouseNumberCode"] == "REAL"
+
+        only_synth = _select_house_number([candidates[0]], CivicKey("10", "", ""))
+        assert only_synth is None
+
+    @respx.mock
+    async def test_r2d4_pianeta_fibra_redirect_emits_unknown_and_preserves_agcom_ftth(
+        self,
+    ) -> None:
+        """R2D-4: IsAvailable=False + IsOnPianetaFibra=True must not override AGCOM FTTH to no."""
+        from fibra_italia_mcp.consensus import compute_consensus
+
+        _mock_5step_aruba(
+            respx,
+            cities=[
+                {
+                    "CityCode": "15146",
+                    "CityName": "MILANO",
+                    "CityNameDisplay": "MILANO (MI)",
+                }
+            ],
+            addresses=[
+                {
+                    "AddressCode": "ADDR_PALERMO",
+                    "AddressName": "VIA PALERMO",
+                    "Descriptor": "SD_PALERMO",
+                }
+            ],
+            house_numbers=[
+                {
+                    "HouseNumberCode": "380100001112223",
+                    "HouseNumberName": "10",
+                    "IsExactMatch": True,
+                    "IsRealAddress": True,
+                    "Descriptor": "ND_10",
+                }
+            ],
+            availability={
+                "IsAvailable": False,
+                "TechnologyCode": None,
+                "AddressData": None,
+                "IsOnPianetaFibra": True,
+                "PianetaFibraOfferCode": "200",
+            },
+            catalog=None,
+        )
+
+        client = ArubaClient()
+        aruba_res = await client.check_address(MILANO, "Via Palermo", "10")
+
+        assert aruba_res.status == "ok"
+        assert aruba_res.ftth_status == "unknown"
+        assert aruba_res.best_technology == "UNKNOWN"
+        assert aruba_res.details["is_on_pianeta_fibra"] is True
+        assert aruba_res.details["pianeta_fibra_offer_code"] == "200"
+        assert any("pianeta fibra" in c.lower() for c in aruba_res.caveats)
+
+        agcom_res = CivicSourceResult(
+            source="agcom_visura_20m",
+            source_kind="institutional_grid_20m",
+            status="ok",
+            ftth_status="available",
+            best_technology="FTTH",
+            wholesalers=["FiberCop"],
+            max_download_mbps=1000.0,
+        )
+        pnrr_res = CivicSourceResult(
+            source="connetti_pnrr_1g",
+            source_kind="pnrr_plan",
+            status="not_found",
+        )
+        verdict = compute_consensus(aruba_res, agcom_res, pnrr_res)
+        assert verdict.ftth_available == "yes"
+        assert verdict.wholesalers == ["FiberCop"]
+
+    @respx.mock
+    @pytest.mark.parametrize(
+        ("municipality", "city_payload", "input_street", "expected_retry_term", "catalog_street"),
+        [
+            (
+                FIRENZE,
+                {"CityCode": "48017", "CityName": "FIRENZE", "CityNameDisplay": "FIRENZE (FI)"},
+                "Via dei Calzaiuoli",
+                "via calzaiuoli",
+                "VIA CALZAIUOLI",
+            ),
+            (
+                ROMA,
+                {"CityCode": "58091", "CityName": "ROMA", "CityNameDisplay": "ROMA (RM)"},
+                "Via 20 Settembre",
+                "via xx settembre",
+                "VIA XX SETTEMBRE",
+            ),
+            (
+                MILANO,
+                {"CityCode": "15146", "CityName": "MILANO", "CityNameDisplay": "MILANO (MI)"},
+                "P.zza Duomo",
+                "piazza duomo",
+                "PIAZZA DUOMO",
+            ),
+        ],
+    )
+    async def test_r2d5_street_query_variants_retry_on_unmatched_get_addresses(
+        self,
+        municipality: MunicipalityRef,
+        city_payload: dict[str, Any],
+        input_street: str,
+        expected_retry_term: str,
+        catalog_street: str,
+    ) -> None:
+        """R2D-5 & R2B-17: retry GetAddresses using generate_street_query_variants."""
+        respx.get(ARUBA_INIT_URL).mock(return_value=httpx.Response(200, text="ok"))
+        respx.get(f"{ARUBA_API_BASE}/GetCities").mock(
+            return_value=httpx.Response(200, json=[city_payload])
+        )
+
+        def _addr_side_effect(request: httpx.Request) -> httpx.Response:
+            term = request.url.params.get("term", "").lower()
+            if term == expected_retry_term:
+                return httpx.Response(
+                    200,
+                    json=[
+                        {
+                            "AddressCode": "ADDR_MATCH",
+                            "AddressName": catalog_street,
+                            "Descriptor": "SD_MATCH",
+                        }
+                    ],
+                )
+            return httpx.Response(200, json=[])
+
+        respx.get(f"{ARUBA_API_BASE}/GetAddresses").mock(side_effect=_addr_side_effect)
+        respx.get(f"{ARUBA_API_BASE}/GetHouseNumbers").mock(
+            return_value=httpx.Response(
+                200,
+                json=[
+                    {
+                        "HouseNumberCode": "EGON_14",
+                        "HouseNumberName": "14",
+                        "IsExactMatch": True,
+                        "IsRealAddress": True,
+                        "Descriptor": "ND_14",
+                    }
+                ],
+            )
+        )
+        respx.post(f"{ARUBA_API_BASE}/GetAddressNumberAvailability").mock(
+            return_value=httpx.Response(
+                200,
+                json={"IsAvailable": False, "TechnologyCode": None, "IsOnPianetaFibra": False},
+            )
+        )
+
+        client = ArubaClient()
+        result = await client.check_address(municipality, input_street, "14")
+        assert result.status == "ok"
+        assert result.egon_id == "EGON_14"
+
+    @respx.mock
+    async def test_r2b9_house_number_retries_base_number_when_non_empty_list_unmatched(
+        self,
+    ) -> None:
+        """R2B-9: retry GetHouseNumbers with base_number when _select_house_number returns None."""
+        respx.get(ARUBA_INIT_URL).mock(return_value=httpx.Response(200, text="ok"))
+        respx.get(f"{ARUBA_API_BASE}/GetCities").mock(
+            return_value=httpx.Response(
+                200,
+                json=[
+                    {
+                        "CityCode": "48017",
+                        "CityName": "FIRENZE",
+                        "CityNameDisplay": "FIRENZE (FI)",
+                    }
+                ],
+            )
+        )
+        respx.get(f"{ARUBA_API_BASE}/GetAddresses").mock(
+            return_value=httpx.Response(
+                200,
+                json=[
+                    {
+                        "AddressCode": "ADDR_CALZ",
+                        "AddressName": "VIA CALZAIUOLI",
+                        "Descriptor": "SD_CALZ",
+                    }
+                ],
+            )
+        )
+
+        def _house_side_effect(request: httpx.Request) -> httpx.Response:
+            term = request.url.params.get("term", "")
+            if term == "10r":
+                # Non-empty list, but only synthetic or plain 10 (no real 10/R)
+                return httpx.Response(
+                    200,
+                    json=[
+                        {
+                            "HouseNumberCode": "SYNTH_10R",
+                            "HouseNumberName": "10r",
+                            "IsExactMatch": True,
+                            "IsRealAddress": False,
+                            "Descriptor": "ND_SYNTH",
+                        }
+                    ],
+                )
+            if term == "10":
+                return httpx.Response(
+                    200,
+                    json=[
+                        {
+                            "HouseNumberCode": "EGON_10",
+                            "HouseNumberName": "10",
+                            "IsExactMatch": True,
+                            "IsRealAddress": True,
+                            "Descriptor": "ND_10",
+                        },
+                        {
+                            "HouseNumberCode": "EGON_10R",
+                            "HouseNumberName": "10/R",
+                            "IsExactMatch": False,
+                            "IsRealAddress": True,
+                            "Descriptor": "ND_10R",
+                        },
+                    ],
+                )
+            return httpx.Response(200, json=[])
+
+        respx.get(f"{ARUBA_API_BASE}/GetHouseNumbers").mock(side_effect=_house_side_effect)
+        respx.post(f"{ARUBA_API_BASE}/GetAddressNumberAvailability").mock(
+            return_value=httpx.Response(
+                200,
+                json={"IsAvailable": False, "TechnologyCode": None, "IsOnPianetaFibra": False},
+            )
+        )
+
+        client = ArubaClient()
+        result = await client.check_address(FIRENZE, "Via Calzaiuoli", "10r")
+        assert result.status == "ok"
+        assert result.egon_id == "EGON_10R"
+
+    @respx.mock
+    async def test_r2b10_multiple_plan_configurations_and_optional_speeds(self) -> None:
+        """R2B-10: evaluate all PlanConfigurations, aggregate addons/wholesalers, no fake up."""
+        _mock_5step_aruba(
+            respx,
+            cities=[{"CityCode": "15146", "CityName": "MILANO", "CityNameDisplay": "MILANO (MI)"}],
+            addresses=[
+                {"AddressCode": "ADDR_1", "AddressName": "VIA TORINO", "Descriptor": "SD_1"}
+            ],
+            house_numbers=[
+                {
+                    "HouseNumberCode": "EGON_2",
+                    "HouseNumberName": "2",
+                    "IsExactMatch": True,
+                    "IsRealAddress": True,
+                    "Descriptor": "ND_2",
+                }
+            ],
+            availability={
+                "IsAvailable": True,
+                "TechnologyCode": "FTTC",
+                "AddressData": "ENC_MULTI",
+            },
+            catalog={
+                "PlanConfigurations": [
+                    {
+                        "FiberService": {
+                            "ProviderCode": "FW",
+                            "TechnologyCode": "FTTC",
+                            "SpeedSpecification": {
+                                "MaxStandardDownload": 200,
+                                "MaxStandardUpload": 20,
+                            },
+                        },
+                        "AvailableAddons": [],
+                    },
+                    {
+                        "FiberService": {
+                            "ProviderCode": "FW",
+                            "TechnologyCode": "FTTH",
+                            "SpeedSpecification": {
+                                "MaxStandardDownload": 1000,
+                                "MaxStandardUpload": 300,
+                                "MaxOptionalDownload": 2500,
+                                "MaxOptionalUpload": 1000,
+                            },
+                        },
+                        "AvailableAddons": [{"Code": "ADDON_A"}],
+                    },
+                    {
+                        "FiberService": {
+                            "ProviderCode": "OF",
+                            "TechnologyCode": "FTTH",
+                            "SpeedSpecification": {
+                                "MaxStandardDownload": 1000,
+                                "MaxStandardUpload": 500,
+                                "MaxOptionalDownload": 2500,
+                                "MaxOptionalUpload": None,
+                            },
+                        },
+                        "AvailableAddons": [{"Code": "ADDON_B"}],
+                    },
+                ]
+            },
+        )
+
+        client = ArubaClient()
+        result = await client.check_address(MILANO, "Via Torino", "2")
+        assert result.status == "ok"
+        assert result.ftth_status == "available"
+        assert result.best_technology == "FTTH"
+        assert result.wholesalers == ["FiberCop", "Open Fiber"]
+        assert result.max_download_mbps == 2500.0
+        assert result.max_upload_mbps == 1000.0
+        assert result.details["available_addons"] == ["ADDON_A", "ADDON_B"]
+
+    @respx.mock
+    async def test_r2b10_10g_optional_without_xgspon_addon_does_not_fabricate_2500_up(
+        self,
+    ) -> None:
+        """R2B-10: default upload to 2500.0 ONLY when _XGSPON_10G_ADDON_CODE is present."""
+        _mock_5step_aruba(
+            respx,
+            cities=[{"CityCode": "15146", "CityName": "MILANO", "CityNameDisplay": "MILANO (MI)"}],
+            addresses=[
+                {"AddressCode": "ADDR_1", "AddressName": "VIA TORINO", "Descriptor": "SD_1"}
+            ],
+            house_numbers=[
+                {
+                    "HouseNumberCode": "EGON_2",
+                    "HouseNumberName": "2",
+                    "IsExactMatch": True,
+                    "IsRealAddress": True,
+                    "Descriptor": "ND_2",
+                }
+            ],
+            availability={
+                "IsAvailable": True,
+                "TechnologyCode": "FTTH",
+                "AddressData": "ENC_NO_ADDON",
+            },
+            catalog={
+                "PlanConfigurations": [
+                    {
+                        "FiberService": {
+                            "ProviderCode": "OF",
+                            "TechnologyCode": "FTTH",
+                            "SpeedSpecification": {
+                                "MaxStandardDownload": 2500,
+                                "MaxStandardUpload": 1000,
+                                "MaxOptionalDownload": 10000,
+                                "MaxOptionalUpload": None,
+                            },
+                        },
+                        "AvailableAddons": [],
+                    }
+                ]
+            },
+        )
+
+        client = ArubaClient()
+        result = await client.check_address(MILANO, "Via Torino", "2")
+        assert result.status == "ok"
+        assert result.max_download_mbps == 10000.0
+        assert result.max_upload_mbps == 1000.0
+
+    def test_r2b13_to_positive_float_units_thousands_and_non_finite(self) -> None:
+        """R2B-13: gb/s, gb units, Italian thousands strings, and finite enforcement."""
+        from fibra_italia_mcp.sources.aruba import _to_positive_float
+
+        assert _to_positive_float({"Value": "2,5", "Unit": "gb/s"}) == 2500.0
+        assert _to_positive_float({"Value": "10", "Unit": "GB"}) == 10000.0
+        assert _to_positive_float("2.500") == 2500.0
+        assert _to_positive_float("10.000") == 10000.0
+        assert _to_positive_float("1.250,5") == 1250.5
+        assert _to_positive_float("0.123") == pytest.approx(0.123)
+        assert _to_positive_float("0.500") == pytest.approx(0.5)
+        assert _to_positive_float("NaN") is None
+        assert _to_positive_float("inf") is None
+        assert _to_positive_float("-inf") is None
+        assert _to_positive_float(float("nan")) is None
+        assert _to_positive_float(float("inf")) is None
+
+    @respx.mock
+    async def test_r2b14_bilingual_city_and_unknown_provider_caveat_and_namespaced_cache(
+        self,
+    ) -> None:
+        """R2B-14 & R2B-17: bilingual city, unknown ProviderCode caveat, namespaced cache key."""
+        respx.get(ARUBA_INIT_URL).mock(return_value=httpx.Response(200, text="ok"))
+
+        def _city_side_effect(request: httpx.Request) -> httpx.Response:
+            term = request.url.params.get("term", "")
+            if "/" in term:
+                return httpx.Response(200, json=[])
+            return httpx.Response(
+                200,
+                json=[
+                    {
+                        "CityCode": "21008",
+                        "CityName": "BOLZANO",
+                        "CityNameDisplay": "BOLZANO (BZ)",
+                    }
+                ],
+            )
+
+        respx.get(f"{ARUBA_API_BASE}/GetCities").mock(side_effect=_city_side_effect)
+        respx.get(f"{ARUBA_API_BASE}/GetAddresses").mock(
+            return_value=httpx.Response(
+                200,
+                json=[
+                    {
+                        "AddressCode": "ADDR_MUSEO",
+                        "AddressName": "VIA MUSEO",
+                        "Descriptor": "SD_MUSEO",
+                    }
+                ],
+            )
+        )
+        respx.get(f"{ARUBA_API_BASE}/GetHouseNumbers").mock(
+            return_value=httpx.Response(
+                200,
+                json=[
+                    {
+                        "HouseNumberCode": "EGON_43",
+                        "HouseNumberName": "43",
+                        "IsExactMatch": True,
+                        "IsRealAddress": True,
+                        "Descriptor": "ND_43",
+                    }
+                ],
+            )
+        )
+        respx.post(f"{ARUBA_API_BASE}/GetAddressNumberAvailability").mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "IsAvailable": True,
+                    "TechnologyCode": "FTTH",
+                    "AddressData": "ENC_BZ",
+                },
+            )
+        )
+        respx.post(f"{ARUBA_API_BASE}/GetCatalog").mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "PlanConfigurations": [
+                        {
+                            "FiberService": {
+                                "ProviderCode": "ALT_NET",
+                                "TechnologyCode": "FTTH",
+                                "SpeedSpecification": {
+                                    "MaxStandardDownload": 1000,
+                                    "MaxStandardUpload": 500,
+                                },
+                            }
+                        }
+                    ]
+                },
+            )
+        )
+
+        cache: TTLLRUCache[Any, CivicSourceResult] = TTLLRUCache()
+        client = ArubaClient(civic_cache=cache)
+        result = await client.check_address(BOLZANO, "Via Museo", "43")
+
+        assert result.status == "ok"
+        assert result.ftth_status == "available"
+        assert result.wholesalers == []
+        assert any("ALT_NET" in c for c in result.caveats)
+        expected_key = ("aruba", "021008", "via museo", CivicKey("43", "", ""))
+        assert expected_key in cache

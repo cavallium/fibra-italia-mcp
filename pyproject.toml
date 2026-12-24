@@ -6,6 +6,7 @@ build-backend = "hatchling.build"
 name = "fibra-italia-mcp"
 version = "0.1.0"
 description = "Italian fiber-optic (FTTH/FTTC/FWA) coverage MCP server combining AGCOM, Connetti Italia PNRR, Infratel BUL, ISTAT, and live Aruba sellability"
+readme = "README.md"
 license = { file = "LICENSE" }
 requires-python = ">=3.10"
 authors = [
@@ -17,6 +18,11 @@ dependencies = [
     "pydantic>=2.7",
     "openpyxl>=3.1",
 ]
+
+[project.urls]
+Homepage = "https://github.com/cavallium/fibra-italia-mcp"
+Repository = "https://github.com/cavallium/fibra-italia-mcp"
+Issues = "https://github.com/cavallium/fibra-italia-mcp/issues"
 
 [project.optional-dependencies]
 dev = [

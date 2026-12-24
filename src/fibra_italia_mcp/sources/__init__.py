@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import http.cookiejar
-from collections.abc import AsyncIterator
+from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from typing import Any
 from weakref import WeakKeyDictionary
@@ -12,12 +12,12 @@ from weakref import WeakKeyDictionary
 import httpx
 
 from fibra_italia_mcp import __version__
+from fibra_italia_mcp.normalization import is_env_truthy
 
 MAX_HTTP_BYTES: int = 10 * 1024 * 1024  # 10 MB hard cap on all remote HTTP responses
 USER_AGENT: str = f"fibra-italia-mcp/{__version__} (+https://github.com/cavallium/fibra-italia-mcp)"
 
 ARUBA_CONCURRENCY_LIMIT: int = 2
-ARUBA_SEMAPHORE: asyncio.Semaphore = asyncio.Semaphore(ARUBA_CONCURRENCY_LIMIT)
 _LOOP_ARUBA_SEMAPHORES: WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Semaphore] = (
     WeakKeyDictionary()
 )
@@ -29,10 +29,7 @@ class ResponseTooLargeError(ValueError):
 
 def get_aruba_semaphore() -> asyncio.Semaphore:
     """Return a concurrency-2 asyncio.Semaphore bound to the active event loop."""
-    try:
-        loop = asyncio.get_running_loop()
-    except RuntimeError:
-        return ARUBA_SEMAPHORE
+    loop = asyncio.get_running_loop()
     sem = _LOOP_ARUBA_SEMAPHORES.get(loop)
     if sem is None:
         sem = asyncio.Semaphore(ARUBA_CONCURRENCY_LIMIT)
@@ -51,9 +48,7 @@ def create_stateless_client(
         follow_redirects=True,
         timeout=timeout,
     )
-    client.cookies.jar.set_policy(
-        http.cookiejar.DefaultCookiePolicy(allowed_domains=[])
-    )
+    client.cookies.jar.set_policy(http.cookiejar.DefaultCookiePolicy(allowed_domains=[]))
     return client
 
 
@@ -62,7 +57,7 @@ async def create_isolated_session_client(
     *,
     timeout: float | httpx.Timeout = 15.0,
     user_agent: str = USER_AGENT,
-) -> AsyncIterator[httpx.AsyncClient]:
+) -> AsyncGenerator[httpx.AsyncClient, None]:
     """Yield a fresh AsyncClient with an isolated cookie jar for a single stateful lookup."""
     client = httpx.AsyncClient(
         cookies=httpx.Cookies(),
@@ -100,23 +95,21 @@ async def fetch_bytes_limited(
                 )
 
         buf = bytearray()
-        async for chunk in response.aiter_bytes():
+        async for chunk in response.aiter_bytes(chunk_size=65536):
+            if len(buf) + len(chunk) > max_bytes:
+                raise ResponseTooLargeError(f"Response body exceeded limit of {max_bytes} bytes")
             buf.extend(chunk)
-            if len(buf) > max_bytes:
-                raise ResponseTooLargeError(
-                    f"Response body exceeded limit of {max_bytes} bytes"
-                )
         return bytes(buf)
 
 
 __all__ = [
     "ARUBA_CONCURRENCY_LIMIT",
-    "ARUBA_SEMAPHORE",
     "MAX_HTTP_BYTES",
-    "ResponseTooLargeError",
     "USER_AGENT",
+    "ResponseTooLargeError",
     "create_isolated_session_client",
     "create_stateless_client",
     "fetch_bytes_limited",
     "get_aruba_semaphore",
+    "is_env_truthy",
 ]

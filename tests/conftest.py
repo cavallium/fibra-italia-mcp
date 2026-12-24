@@ -11,7 +11,7 @@ from fibra_italia_mcp.models import MunicipalityRef
 
 
 def pytest_collection_modifyitems(
-    config: pytest.Config,
+    config: pytest.Config,  # noqa: ARG001
     items: list[pytest.Item],
 ) -> None:
     """Skip @pytest.mark.live tests unless RUN_LIVE_TESTS=1 is explicitly set."""

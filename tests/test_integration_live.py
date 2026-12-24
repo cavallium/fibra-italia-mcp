@@ -102,6 +102,78 @@ class TestLiveCivicCoverage:
         assert pnrr.status == "ok"
         assert pnrr.ftth_status == "available"
 
+    async def test_milano_via_palermo_10_pianeta_fibra_does_not_override_fibercop_ftth(
+        self,
+        live_service: FibraItaliaService,
+    ) -> None:
+        """R2D-4: Aruba IsOnPianetaFibra must not override AGCOM FiberCop FTTH to 'no'."""
+        resp = await live_service.check_address_fiber(
+            comune="Milano",
+            indirizzo="Via Palermo",
+            civico="10",
+        )
+        assert resp.status == "ok", f"Unexpected response: {resp.model_dump()}"
+        assert resp.verdict is not None
+        assert resp.verdict.ftth_available == "yes"
+        assert "FiberCop" in resp.verdict.wholesalers
+        aruba = resp.sources["aruba_live"]
+        assert aruba.status == "ok"
+        if aruba.details.get("is_on_pianeta_fibra") is True:
+            assert aruba.ftth_status == "unknown"
+            assert any("pianeta fibra" in c.lower() for c in aruba.caveats)
+
+    async def test_firenze_via_dei_calzaiuoli_10r_and_10_distinguished(
+        self,
+        live_service: FibraItaliaService,
+    ) -> None:
+        """R2D-5 & R2B-9: preposition-stripped retry finds and distinguishes 10r vs 10."""
+        resp_red = await live_service.check_address_fiber(
+            comune="Firenze",
+            indirizzo="Via dei Calzaiuoli",
+            civico="10r",
+        )
+        resp_plain = await live_service.check_address_fiber(
+            comune="Firenze",
+            indirizzo="Via dei Calzaiuoli",
+            civico="10",
+        )
+        assert resp_red.status == "ok", f"10r: {resp_red.model_dump()}"
+        assert resp_plain.status == "ok", f"10: {resp_plain.model_dump()}"
+        assert resp_red.sources["aruba_live"].status == "ok"
+        assert resp_plain.sources["aruba_live"].status == "ok"
+        assert resp_red.sources["agcom_visura_20m"].status == "ok"
+        assert resp_plain.sources["agcom_visura_20m"].status == "ok"
+        assert resp_red.sources["aruba_live"].egon_id is not None
+        assert resp_plain.sources["aruba_live"].egon_id is not None
+        assert resp_red.sources["aruba_live"].egon_id != resp_plain.sources["aruba_live"].egon_id
+
+    async def test_roma_via_20_settembre_14_arabic_to_roman_retry(
+        self,
+        live_service: FibraItaliaService,
+    ) -> None:
+        """R2D-5: Arabic->Roman retry matches 'VIA XX SETTEMBRE' on Aruba and AGCOM."""
+        resp = await live_service.check_address_fiber(
+            comune="Roma",
+            indirizzo="Via 20 Settembre",
+            civico="14",
+        )
+        assert resp.status == "ok", f"Unexpected response: {resp.model_dump()}"
+        assert resp.sources["aruba_live"].status == "ok"
+        assert resp.sources["agcom_visura_20m"].status == "ok"
+
+    async def test_bolzano_via_museo_43_bilingual_agcom_visura(
+        self,
+        live_service: FibraItaliaService,
+    ) -> None:
+        """R2D-2 & R2B-14: bilingual Bolzano/Bozen resolves cleanly on AGCOM Visura."""
+        resp = await live_service.check_address_fiber(
+            comune="Bolzano",
+            indirizzo="Via Museo",
+            civico="43",
+        )
+        assert resp.status == "ok", f"Unexpected response: {resp.model_dump()}"
+        assert resp.sources["agcom_visura_20m"].status == "ok"
+
 
 class TestLiveMunicipalCoverage:
     async def test_milano_municipal_coverage(
@@ -116,6 +188,10 @@ class TestLiveMunicipalCoverage:
         assert resp.agcom.status == "ok"
         assert resp.agcom.ftth_coverage_desi_pct is not None
         assert resp.agcom.ftth_coverage_desi_pct >= 90.0
+        assert resp.agcom.postal_addresses is not None
+        assert resp.agcom.postal_addresses > 0
+        assert resp.agcom.ftth_postal_addresses is not None
+        assert resp.agcom.ftth_postal_addresses > 0
 
     async def test_zogno_municipal_agcom_connetti_bul(
         self,
@@ -159,3 +235,14 @@ class TestLiveMunicipalCoverage:
         assert by_name.municipality.codice_istat == by_historic.municipality.codice_istat
         assert by_name.municipality.codice_istat != "090047"
         assert any("090047" in c for c in by_historic.caveats)
+
+    async def test_laquila_municipal_coverage_bul_dates_populated(
+        self,
+        live_service: FibraItaliaService,
+    ) -> None:
+        """R2D-1: BUL timeline/operability dates are populated for L'Aquila."""
+        resp = await live_service.get_municipality_coverage(comune="L'Aquila")
+        assert resp.status == "ok", f"Unexpected response: {resp.model_dump()}"
+        assert resp.bul is not None
+        assert resp.bul.status == "ok"
+        assert resp.bul.fiber_operability_date is not None or resp.bul.fiber_plan_end is not None

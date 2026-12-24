@@ -52,9 +52,7 @@ def _make_live(
                 else max_download_mbps
             ),
             max_upload_mbps=(
-                (20.0 if tech == "FTTC" else None)
-                if max_upload_mbps is None
-                else max_upload_mbps
+                (20.0 if tech == "FTTC" else None) if max_upload_mbps is None else max_upload_mbps
             ),
             estimated_download_mbps=estimated_download_mbps,
             estimated_upload_mbps=estimated_upload_mbps,
@@ -196,32 +194,16 @@ def _expected_row_spec(
     if live_s == "unavailable" and grid_s == "available" and pnrr_s == "planned":
         return (5, False, "planned", "medium", [], True)
     # Row 6
-    if (
-        live_s == "unavailable"
-        and grid_s == "available"
-        and pnrr_s in {"unavailable", "unknown"}
-    ):
+    if live_s == "unavailable" and grid_s == "available" and pnrr_s in {"unavailable", "unknown"}:
         return (6, False, "no", "medium", [], True)
     # Row 7
-    if (
-        live_s == "unavailable"
-        and grid_s in {"unavailable", "unknown"}
-        and pnrr_s == "planned"
-    ):
+    if live_s == "unavailable" and grid_s in {"unavailable", "unknown"} and pnrr_s == "planned":
         return (7, False, "planned", "high", [], True)
     # Row 8
-    if (
-        live_s == "unavailable"
-        and grid_s == "unavailable"
-        and pnrr_s in {"unavailable", "unknown"}
-    ):
+    if live_s == "unavailable" and grid_s == "unavailable" and pnrr_s in {"unavailable", "unknown"}:
         return (8, False, "no", "high", [], False)
     # Row 9
-    if (
-        live_s == "unavailable"
-        and grid_s == "unknown"
-        and pnrr_s in {"unavailable", "unknown"}
-    ):
+    if live_s == "unavailable" and grid_s == "unknown" and pnrr_s in {"unavailable", "unknown"}:
         return (9, False, "no", "medium", [], True)
     # Row 10
     if live_s == "unknown" and grid_s == "available" and pnrr_s == "available":
@@ -236,11 +218,7 @@ def _expected_row_spec(
     if live_s == "unknown" and grid_s != "available" and pnrr_s == "planned":
         return (13, None, "planned", "medium", [], True)
     # Row 14
-    if (
-        live_s == "unknown"
-        and grid_s == "unavailable"
-        and pnrr_s in {"unavailable", "unknown"}
-    ):
+    if live_s == "unknown" and grid_s == "unavailable" and pnrr_s in {"unavailable", "unknown"}:
         return (14, None, "no", "medium", [], True)
     # Row 15
     if live_s == "unknown" and grid_s == "unknown" and pnrr_s == "unavailable":
@@ -291,7 +269,7 @@ class TestConsensusDecisionTable:
             assert verdict.best_technology == "FTTH", f"Row {row_num}"
         else:
             assert verdict.best_technology != "FTTH", f"Row {row_num} leaked FTTH!"
-        if exp_avail == "planned":
+        if exp_avail == "planned" or (row_num == 11 and pnrr_s == "planned"):
             assert verdict.planned_operator == "Open Fiber", f"Row {row_num}"
         else:
             assert verdict.planned_operator is None, f"Row {row_num}"
@@ -452,6 +430,67 @@ class TestConsensusInvariants:
         assert verdict.best_technology == "FTTC"
         assert verdict.max_download_mbps == 150.0
         assert verdict.max_upload_mbps is None
+
+    @pytest.mark.parametrize("grid_status", ["not_found", "error", "skipped"])
+    def test_row3_emits_caveat_for_any_unknown_grid_status(self, grid_status: str) -> None:
+        live = _make_live("available")
+        grid = _make_grid("unknown", status=grid_status)
+        pnrr = _make_pnrr("unknown")
+
+        verdict = compute_consensus(live, grid, pnrr)
+
+        assert verdict.ftth_available == "yes"
+        assert verdict.real_sellable_ftth is True
+        assert verdict.confidence == "medium"
+        assert len(verdict.caveats) >= 1
+
+    def test_row11_pnrr_planned_sets_planned_operator_and_caveat(self) -> None:
+        live = _make_live("unknown")
+        grid = _make_grid("available", wholesalers=["FiberCop"])
+        pnrr = _make_pnrr("planned", planned_operator="Open Fiber")
+
+        verdict = compute_consensus(live, grid, pnrr)
+
+        assert verdict.ftth_available == "yes"
+        assert verdict.real_sellable_ftth is None
+        assert verdict.confidence == "medium"
+        assert verdict.wholesalers == ["FiberCop"]
+        assert verdict.planned_operator == "Open Fiber"
+        assert len(verdict.caveats) >= 2
+        assert any("planned" in c.lower() and "adjacent" in c.lower() for c in verdict.caveats)
+
+    def test_row16_distinguishes_all_errored_from_genuine_not_found(self) -> None:
+        err_live = CivicSourceResult(
+            source="aruba_live",
+            source_kind="live_commercial",
+            status="error",
+            ftth_status="unknown",
+            best_technology="UNKNOWN",
+            error="timeout",
+        )
+        err_grid = _make_grid("unknown", status="error")
+        err_pnrr = CivicSourceResult(
+            source="connetti_pnrr_1g",
+            source_kind="pnrr_plan",
+            status="error",
+            ftth_status="unknown",
+            best_technology="UNKNOWN",
+            error="503",
+        )
+
+        v_all_err = compute_consensus(err_live, err_grid, err_pnrr)
+        assert v_all_err.caveats == ["All queried coverage sources failed or timed out."]
+
+        # Live skipped, remaining two errored -> still all queried errored!
+        skip_live = _make_live("unknown")
+        v_queried_err = compute_consensus(skip_live, err_grid, err_pnrr)
+        assert v_queried_err.caveats == ["All queried coverage sources failed or timed out."]
+
+        # Genuine not_found
+        nf_grid = _make_grid("unknown", status="not_found")
+        nf_pnrr = _make_pnrr("unknown")
+        v_not_found = compute_consensus(skip_live, nf_grid, nf_pnrr)
+        assert v_not_found.caveats == ["No source matched the address."]
 
 
 class TestConsensusZeroVendorLiterals:

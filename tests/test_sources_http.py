@@ -2,16 +2,24 @@
 
 from __future__ import annotations
 
+import asyncio
+import logging
 from collections.abc import AsyncIterator
 
 import httpx
 import pytest
 import respx
 
+from fibra_italia_mcp import __main__ as main_mod
+from fibra_italia_mcp import sources as sources_mod
 from fibra_italia_mcp.sources import (
+    ARUBA_CONCURRENCY_LIMIT,
     ResponseTooLargeError,
+    create_isolated_session_client,
     create_stateless_client,
     fetch_bytes_limited,
+    get_aruba_semaphore,
+    is_env_truthy,
 )
 
 
@@ -129,3 +137,107 @@ class TestFetchBytesLimited:
 
         assert got_exact == exact_payload
         assert got_chunked == b"".join(chunked_payload)
+
+    async def test_checks_size_before_extending_buffer_with_64k_chunks(self) -> None:
+        """R2A-11: stream with chunk_size=65536 and fail before appending oversized chunk."""
+        recorded_chunk_sizes: list[int | None] = []
+
+        class _SpyResponse:
+            def __init__(self) -> None:
+                self.headers: dict[str, str] = {}
+
+            def raise_for_status(self) -> None:
+                return None
+
+            async def aiter_bytes(self, chunk_size: int | None = None) -> AsyncIterator[bytes]:
+                recorded_chunk_sizes.append(chunk_size)
+                yield b"a" * 600
+                yield b"b" * 600
+
+        class _SpyStreamCtx:
+            async def __aenter__(self) -> _SpyResponse:
+                return _SpyResponse()
+
+            async def __aexit__(self, *args: object) -> None:
+                return None
+
+        class _SpyClient:
+            def stream(self, method: str, url: str, **kwargs: object) -> _SpyStreamCtx:
+                del method, url, kwargs
+                return _SpyStreamCtx()
+
+        with pytest.raises(ResponseTooLargeError, match="exceeded limit"):
+            await fetch_bytes_limited(
+                _SpyClient(),  # type: ignore[arg-type]
+                "GET",
+                "https://limit.example.test/spy",
+                max_bytes=1000,
+            )
+
+        assert recorded_chunk_sizes == [65536]
+
+
+class TestArubaSemaphoreAndEnvHelpers:
+    def test_no_import_time_aruba_semaphore_global(self) -> None:
+        assert ARUBA_CONCURRENCY_LIMIT == 2
+        assert not hasattr(sources_mod, "ARUBA_SEMAPHORE")
+
+    async def test_get_aruba_semaphore_returns_loop_bound_instance(self) -> None:
+        sem1 = get_aruba_semaphore()
+        sem2 = get_aruba_semaphore()
+        assert sem1 is sem2
+        assert isinstance(sem1, asyncio.Semaphore)
+
+    def test_get_aruba_semaphore_isolated_per_event_loop_and_requires_running_loop(self) -> None:
+        with pytest.raises(RuntimeError, match="no running event loop"):
+            get_aruba_semaphore()
+
+        async def _grab() -> asyncio.Semaphore:
+            return get_aruba_semaphore()
+
+        sem_a = asyncio.run(_grab())
+        sem_b = asyncio.run(_grab())
+        assert sem_a is not sem_b
+
+    async def test_create_isolated_session_client_closes_on_exit(self) -> None:
+        async with create_isolated_session_client() as client:
+            assert isinstance(client, httpx.AsyncClient)
+            assert client.is_closed is False
+        assert client.is_closed is True
+
+    @pytest.mark.parametrize(
+        ("val", "expected"),
+        [
+            ("1", True),
+            ("true", True),
+            ("TRUE", True),
+            (" Yes ", True),
+            ("0", False),
+            ("false", False),
+            ("no", False),
+            ("", False),
+            (None, False),
+        ],
+    )
+    def test_is_env_truthy(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        val: str | None,
+        expected: bool,
+    ) -> None:
+        if val is None:
+            monkeypatch.delenv("FIBRA_ITALIA_TEST_FLAG", raising=False)
+        else:
+            monkeypatch.setenv("FIBRA_ITALIA_TEST_FLAG", val)
+        assert is_env_truthy("FIBRA_ITALIA_TEST_FLAG") is expected
+
+    def test_configure_stderr_logging_uses_env_truthy(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("FIBRA_ITALIA_DEBUG", "true")
+        main_mod.configure_stderr_logging()
+        assert logging.getLogger().level == logging.DEBUG
+
+        monkeypatch.setenv("FIBRA_ITALIA_DEBUG", "0")
+        main_mod.configure_stderr_logging()
+        assert logging.getLogger().level == logging.WARNING

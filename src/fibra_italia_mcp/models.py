@@ -6,7 +6,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field, field_validator, model_validator
 
-from fibra_italia_mcp.normalization import normalize_istat_code
+from fibra_italia_mcp.normalization import is_ascii_digits, normalize_istat_code
 
 CivicSourceName = Literal["aruba_live", "agcom_visura_20m", "connetti_pnrr_1g"]
 CivicSourceKind = Literal["live_commercial", "institutional_grid_20m", "pnrr_plan"]
@@ -44,6 +44,8 @@ class MunicipalityRef(BaseModel):
 
     @model_validator(mode="after")
     def _ensure_unpadded(self) -> MunicipalityRef:
+        if not is_ascii_digits(self.codice_istat):
+            raise ValueError(f"Invalid ISTAT municipality code: {self.codice_istat!r}")
         if not self.pro_com_unpadded:
             self.pro_com_unpadded = str(int(self.codice_istat))
         return self

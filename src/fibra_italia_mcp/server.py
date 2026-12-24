@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import importlib
 import logging
-import os
-from collections.abc import AsyncIterator, Coroutine
+import time
+from collections.abc import AsyncGenerator, Coroutine
 from contextlib import asynccontextmanager
-from typing import Any
+from typing import Any, Literal
 
 import httpx
 
@@ -15,7 +16,14 @@ try:
     from mcp.server.mcpserver import Context
     from mcp.server.mcpserver import MCPServer as FastMCP
 except ImportError:  # pragma: no cover - compatibility with mcp 1.x
-    from mcp.server.fastmcp import Context, FastMCP  # type: ignore[import-not-found,no-redef]
+    _fastmcp_mod: Any = importlib.import_module("mcp.server.fastmcp")
+    Context = _fastmcp_mod.Context  # type: ignore[misc]
+    FastMCP = _fastmcp_mod.FastMCP  # type: ignore[misc]
+
+try:
+    from mcp.types import ToolAnnotations
+except ImportError:  # pragma: no cover - compatibility with older mcp SDK
+    ToolAnnotations = None  # type: ignore[assignment,misc]
 
 from fibra_italia_mcp import __version__
 from fibra_italia_mcp.cache import DiskCache, TTLLRUCache
@@ -31,8 +39,15 @@ from fibra_italia_mcp.models import (
     DisambiguationCandidate,
     MunicipalityCoverageResponse,
     MunicipalityRef,
+    ResponseStatus,
 )
-from fibra_italia_mcp.normalization import normalize_istat_code, parse_address_and_civico
+from fibra_italia_mcp.normalization import (
+    is_ascii_digits,
+    is_env_truthy,
+    normalize_istat_code,
+    parse_address_and_civico,
+    street_body_tokens,
+)
 from fibra_italia_mcp.sources import create_stateless_client
 from fibra_italia_mcp.sources.agcom import AgcomClient
 from fibra_italia_mcp.sources.aruba import ArubaClient
@@ -42,17 +57,27 @@ from fibra_italia_mcp.sources.istat import IstatRepository
 
 logger = logging.getLogger(__name__)
 
-_TRUTHY_VALUES: frozenset[str] = frozenset({"1", "true", "yes"})
 DEFAULT_CIVIC_TIMEOUT_SECONDS: float = 25.0
 DEFAULT_MUNICIPAL_TIMEOUT_SECONDS: float = 30.0
+MAX_LOCATION_INPUT_LENGTH: int = 256
+MAX_QUALIFIER_INPUT_LENGTH: int = 64
 
-
-def _is_env_truthy(name: str) -> bool:
-    return os.environ.get(name, "").strip().lower() in _TRUTHY_VALUES
+_READ_ONLY_TOOL_ANNOTATIONS: Any = (
+    ToolAnnotations.model_validate(
+        {
+            "readOnlyHint": True,
+            "destructiveHint": False,
+            "idempotentHint": True,
+            "openWorldHint": True,
+        }
+    )
+    if ToolAnnotations is not None
+    else None
+)
 
 
 def _is_debug_enabled() -> bool:
-    return _is_env_truthy("FIBRA_ITALIA_DEBUG")
+    return is_env_truthy("FIBRA_ITALIA_DEBUG")
 
 
 def _civic_error_result(
@@ -94,6 +119,17 @@ async def _gather_with_budget(
     if not coros:
         return {}
 
+    if timeout <= 0:
+        for coro in coros.values():
+            coro.close()
+        return {
+            name: (
+                None,
+                TimeoutError("Overall lookup budget exhausted before source query"),
+            )
+            for name in coros
+        }
+
     tasks: dict[str, asyncio.Task[Any]] = {
         name: asyncio.create_task(coro) for name, coro in coros.items()
     }
@@ -116,8 +152,13 @@ async def _gather_with_budget(
     outcomes: dict[str, tuple[Any, Exception | None]] = {}
     for task in done:
         name = task_to_name[task]
+        if task.cancelled():
+            outcomes[name] = (None, RuntimeError(f"Task '{name}' was cancelled"))
+            continue
         try:
             outcomes[name] = (task.result(), None)
+        except asyncio.CancelledError:
+            outcomes[name] = (None, RuntimeError(f"Task '{name}' was cancelled"))
         except Exception as exc:
             outcomes[name] = (None, exc)
 
@@ -138,7 +179,9 @@ class FibraItaliaService:
         self,
         *,
         disk_cache: DiskCache | None = None,
-        civic_cache: TTLLRUCache | None = None,
+        civic_cache: TTLLRUCache[Any, Any] | None = None,
+        agcom_civic_cache: TTLLRUCache[Any, Any] | None = None,
+        aruba_civic_cache: TTLLRUCache[Any, Any] | None = None,
         http_client: httpx.AsyncClient | None = None,
         istat: IstatRepository | None = None,
         agcom: AgcomClient | None = None,
@@ -150,10 +193,26 @@ class FibraItaliaService:
         municipal_timeout_seconds: float = DEFAULT_MUNICIPAL_TIMEOUT_SECONDS,
     ) -> None:
         self.disk_cache: DiskCache = disk_cache if disk_cache is not None else DiskCache()
-        self.civic_cache: TTLLRUCache = (
-            civic_cache
-            if civic_cache is not None
-            else TTLLRUCache(maxsize=256, ttl_seconds=900.0)
+        self.agcom_civic_cache: TTLLRUCache[Any, Any] = (
+            agcom_civic_cache
+            if agcom_civic_cache is not None
+            else (
+                civic_cache
+                if civic_cache is not None
+                else TTLLRUCache(maxsize=256, ttl_seconds=900.0)
+            )
+        )
+        self.aruba_civic_cache: TTLLRUCache[Any, Any] = (
+            aruba_civic_cache
+            if aruba_civic_cache is not None
+            else (
+                civic_cache
+                if civic_cache is not None
+                else TTLLRUCache(maxsize=256, ttl_seconds=900.0)
+            )
+        )
+        self.civic_cache: TTLLRUCache[Any, Any] = (
+            civic_cache if civic_cache is not None else self.agcom_civic_cache
         )
         self._owns_http_client: bool = http_client is None
         self.http_client: httpx.AsyncClient = (
@@ -165,21 +224,19 @@ class FibraItaliaService:
         self.agcom: AgcomClient = (
             agcom
             if agcom is not None
-            else AgcomClient(self.http_client, self.disk_cache, civic_cache=self.civic_cache)
+            else AgcomClient(self.http_client, self.disk_cache, civic_cache=self.agcom_civic_cache)
         )
         self.connetti: ConnettiClient = (
-            connetti
-            if connetti is not None
-            else ConnettiClient(self.http_client, self.disk_cache)
+            connetti if connetti is not None else ConnettiClient(self.http_client, self.disk_cache)
         )
         self.bul: BulClient = (
             bul if bul is not None else BulClient(self.http_client, self.disk_cache)
         )
         self.aruba: ArubaClient = (
-            aruba if aruba is not None else ArubaClient(civic_cache=self.civic_cache)
+            aruba if aruba is not None else ArubaClient(civic_cache=self.aruba_civic_cache)
         )
         self.institutional_only: bool = (
-            _is_env_truthy("FIBRA_ITALIA_INSTITUTIONAL_ONLY")
+            is_env_truthy("FIBRA_ITALIA_INSTITUTIONAL_ONLY")
             if institutional_only is None
             else institutional_only
         )
@@ -214,7 +271,7 @@ class FibraItaliaService:
             return None, candidates, caveats, None
 
         # Reverse historic pre-2026 Sardegna ISTAT code fallback (e.g. 090047 -> Olbia 113017)
-        if raw.isdigit() and 5 <= len(raw) <= 6:
+        if is_ascii_digits(raw) and 4 <= len(raw) <= 6:
             try:
                 historic = await self.connetti.resolve_historic_code(raw)
             except Exception as exc:
@@ -247,11 +304,15 @@ class FibraItaliaService:
                     )
                     return mapped, [], caveats, None
 
-        if not caveats:
-            caveats.append(
-                f"Municipality '{raw}' was not found in ISTAT anagrafica. "
-                "If this is a frazione or locality, pass the parent administrative comune name."
-            )
+        not_found_caveat = (
+            f"Municipality '{raw}' was not found in ISTAT anagrafica. "
+            "If this is a frazione or locality, pass the parent administrative comune name."
+        )
+        if not any(
+            "was not found in istat" in c.lower() or "matched provincia" in c.lower()
+            for c in caveats
+        ):
+            caveats.append(not_found_caveat)
         return None, [], caveats, None
 
     async def check_address_fiber(
@@ -278,6 +339,28 @@ class FibraItaliaService:
                 caveats=["Both 'comune' and 'indirizzo' must be non-empty strings."],
             )
 
+        if len(comune) > MAX_LOCATION_INPUT_LENGTH or len(indirizzo) > MAX_LOCATION_INPUT_LENGTH:
+            return AddressFiberResponse(
+                status="invalid_input",
+                query=query,
+                caveats=[
+                    f"Parameters 'comune' and 'indirizzo' must be at most "
+                    f"{MAX_LOCATION_INPUT_LENGTH} characters."
+                ],
+            )
+
+        if (civico is not None and len(civico) > MAX_QUALIFIER_INPUT_LENGTH) or (
+            provincia is not None and len(provincia) > MAX_QUALIFIER_INPUT_LENGTH
+        ):
+            return AddressFiberResponse(
+                status="invalid_input",
+                query=query,
+                caveats=[
+                    f"Parameters 'civico' and 'provincia' must be at most "
+                    f"{MAX_QUALIFIER_INPUT_LENGTH} characters."
+                ],
+            )
+
         try:
             parsed = parse_address_and_civico(indirizzo, civico)
         except ValueError as exc:
@@ -290,7 +373,17 @@ class FibraItaliaService:
                 ],
             )
 
-        if not parsed.street or parsed.civic_key is None or not parsed.civico:
+        if not parsed.street or not street_body_tokens(parsed.street):
+            return AddressFiberResponse(
+                status="invalid_input",
+                query=query,
+                caveats=[
+                    "Invalid street name ('indirizzo'): provide a complete street name "
+                    "(e.g., 'Via Torino')."
+                ],
+            )
+
+        if parsed.civic_key is None or not parsed.civico:
             return AddressFiberResponse(
                 status="invalid_input",
                 query=query,
@@ -313,10 +406,22 @@ class FibraItaliaService:
                 parsed.civico,
             )
 
-        municipality, candidates, caveats, resolve_error = await self._resolve_municipality(
-            comune,
-            provincia,
-        )
+        deadline = time.monotonic() + self.civic_timeout_seconds
+        try:
+            municipality, candidates, caveats, resolve_error = await asyncio.wait_for(
+                self._resolve_municipality(comune, provincia),
+                timeout=max(0.0, deadline - time.monotonic()),
+            )
+        except (TimeoutError, asyncio.TimeoutError):
+            return AddressFiberResponse(
+                status="error",
+                query=query,
+                caveats=[
+                    f"Municipality resolution timed out after "
+                    f"{self.civic_timeout_seconds:.1f}s overall lookup budget."
+                ],
+            )
+
         if resolve_error is not None:
             return AddressFiberResponse(
                 status="error",
@@ -374,7 +479,8 @@ class FibraItaliaService:
                 reason = "Skipped because include_live_check=False."
             live_result = _civic_skipped_result("aruba_live", "live_commercial", reason)
 
-        outcomes = await _gather_with_budget(coros, timeout=self.civic_timeout_seconds)
+        remaining_budget = max(0.0, deadline - time.monotonic())
+        outcomes = await _gather_with_budget(coros, timeout=remaining_budget)
 
         if effective_live:
             res_val, res_err = outcomes["aruba_live"]
@@ -410,18 +516,26 @@ class FibraItaliaService:
         else:
             pnrr_result = pnrr_val
 
+        sources = {
+            "aruba_live": live_result,
+            "agcom_visura_20m": grid_result,
+            "connetti_pnrr_1g": pnrr_result,
+        }
+        enabled_sources = [src for src in sources.values() if src.status != "skipped"]
+        top_status: ResponseStatus = (
+            "error"
+            if enabled_sources and all(src.status == "error" for src in enabled_sources)
+            else "ok"
+        )
+
         verdict = compute_consensus(live_result, grid_result, pnrr_result)
 
         return AddressFiberResponse(
-            status="ok",
+            status=top_status,
             query=query,
             municipality=municipality,
             verdict=verdict,
-            sources={
-                "aruba_live": live_result,
-                "agcom_visura_20m": grid_result,
-                "connetti_pnrr_1g": pnrr_result,
-            },
+            sources=sources,
             caveats=caveats,
         )
 
@@ -445,10 +559,41 @@ class FibraItaliaService:
                 caveats=["Parameter 'comune' must be a non-empty string."],
             )
 
-        municipality, candidates, caveats, resolve_error = await self._resolve_municipality(
-            comune,
-            provincia,
-        )
+        if len(comune) > MAX_LOCATION_INPUT_LENGTH:
+            return MunicipalityCoverageResponse(
+                status="invalid_input",
+                query=query,
+                caveats=[
+                    f"Parameter 'comune' must be at most {MAX_LOCATION_INPUT_LENGTH} characters."
+                ],
+            )
+
+        if provincia is not None and len(provincia) > MAX_QUALIFIER_INPUT_LENGTH:
+            return MunicipalityCoverageResponse(
+                status="invalid_input",
+                query=query,
+                caveats=[
+                    f"Parameter 'provincia' must be at most "
+                    f"{MAX_QUALIFIER_INPUT_LENGTH} characters."
+                ],
+            )
+
+        deadline = time.monotonic() + self.municipal_timeout_seconds
+        try:
+            municipality, candidates, caveats, resolve_error = await asyncio.wait_for(
+                self._resolve_municipality(comune, provincia),
+                timeout=max(0.0, deadline - time.monotonic()),
+            )
+        except (TimeoutError, asyncio.TimeoutError):
+            return MunicipalityCoverageResponse(
+                status="error",
+                query=query,
+                caveats=[
+                    f"Municipality resolution timed out after "
+                    f"{self.municipal_timeout_seconds:.1f}s overall lookup budget."
+                ],
+            )
+
         if resolve_error is not None:
             return MunicipalityCoverageResponse(
                 status="error",
@@ -479,7 +624,8 @@ class FibraItaliaService:
         if include_bul_details:
             coros["bul"] = self.bul.get_municipality_stats(municipality)
 
-        outcomes = await _gather_with_budget(coros, timeout=self.municipal_timeout_seconds)
+        remaining_budget = max(0.0, deadline - time.monotonic())
+        outcomes = await _gather_with_budget(coros, timeout=remaining_budget)
 
         agcom_val, agcom_err = outcomes["agcom"]
         if agcom_err is not None:
@@ -517,8 +663,15 @@ class FibraItaliaService:
                 caveats=["Skipped because include_bul_details=False."],
             )
 
+        enabled_stats = [
+            s for s in (agcom_stats, connetti_stats, bul_stats) if s.status != "skipped"
+        ]
+        top_status: ResponseStatus = (
+            "error" if enabled_stats and all(s.status == "error" for s in enabled_stats) else "ok"
+        )
+
         return MunicipalityCoverageResponse(
-            status="ok",
+            status=top_status,
             query=query,
             municipality=municipality,
             agcom=agcom_stats,
@@ -542,7 +695,7 @@ def create_mcp_server(service: FibraItaliaService | None = None) -> FastMCP:
     """Create the fibra-italia-mcp server exposing strictly 2 MCP tools."""
 
     @asynccontextmanager
-    async def _lifespan(_server: Any) -> AsyncIterator[FibraItaliaService]:
+    async def _lifespan(_server: Any) -> AsyncGenerator[FibraItaliaService, None]:
         if service is not None:
             yield service
             return
@@ -552,6 +705,9 @@ def create_mcp_server(service: FibraItaliaService | None = None) -> FastMCP:
         finally:
             await managed.aclose()
 
+    log_level: Literal["DEBUG", "WARNING"] = (
+        "DEBUG" if is_env_truthy("FIBRA_ITALIA_DEBUG") else "WARNING"
+    )
     server_kwargs: dict[str, Any] = {
         "lifespan": _lifespan,
         "instructions": (
@@ -564,11 +720,14 @@ def create_mcp_server(service: FibraItaliaService | None = None) -> FastMCP:
         mcp = FastMCP(
             "fibra-italia-mcp",
             version=__version__,
-            log_level="WARNING",
+            log_level=log_level,
             **server_kwargs,
         )
     except TypeError:  # pragma: no cover - compatibility with mcp 1.x signatures
-        mcp = FastMCP("fibra-italia-mcp", **server_kwargs)
+        try:
+            mcp = FastMCP("fibra-italia-mcp", log_level=log_level, **server_kwargs)
+        except TypeError:
+            mcp = FastMCP("fibra-italia-mcp", **server_kwargs)
 
     async def _acquire_service(
         ctx: Context | None,
@@ -580,7 +739,13 @@ def create_mcp_server(service: FibraItaliaService | None = None) -> FastMCP:
             return service, False
         return FibraItaliaService(), True
 
-    @mcp.tool()
+    tool_kwargs: dict[str, Any] = (
+        {"annotations": _READ_ONLY_TOOL_ANNOTATIONS}
+        if _READ_ONLY_TOOL_ANNOTATIONS is not None
+        else {}
+    )
+
+    @mcp.tool(**tool_kwargs)
     async def check_address_fiber(
         comune: str,
         indirizzo: str,
@@ -624,7 +789,7 @@ def create_mcp_server(service: FibraItaliaService | None = None) -> FastMCP:
             if should_close:
                 await svc.aclose()
 
-    @mcp.tool()
+    @mcp.tool(**tool_kwargs)
     async def get_municipality_coverage(
         comune: str,
         provincia: str | None = None,
@@ -670,6 +835,8 @@ def run_stdio() -> None:
 __all__ = [
     "DEFAULT_CIVIC_TIMEOUT_SECONDS",
     "DEFAULT_MUNICIPAL_TIMEOUT_SECONDS",
+    "MAX_LOCATION_INPUT_LENGTH",
+    "MAX_QUALIFIER_INPUT_LENGTH",
     "FibraItaliaService",
     "create_mcp_server",
     "run_stdio",

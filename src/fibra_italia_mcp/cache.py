@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import copy
 import logging
 import os
 import re
@@ -11,9 +12,11 @@ import tempfile
 import time
 from collections import OrderedDict
 from collections.abc import Awaitable, Callable, Collection, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Generic, TypeVar
+from typing import Generic, TypeVar, cast
+
+from pydantic import BaseModel
 
 logger = logging.getLogger(__name__)
 
@@ -36,35 +39,53 @@ def resolve_default_cache_dir() -> Path:
     return Path.home() / ".cache" / "fibra-italia-mcp"
 
 
+def _consume_task_exception(task: asyncio.Task[tuple[bytes, bool, float]]) -> None:
+    """Prevent 'Task exception was never retrieved' warnings when all waiters cancel."""
+    if not task.cancelled():
+        with contextlib.suppress(Exception):
+            task.exception()
+
+
+def _clone_value(value: V) -> V:
+    """Return an isolated copy so caller mutations cannot corrupt cached entries."""
+    if value is None or isinstance(value, (bool, int, float, str, bytes)):
+        return value
+    if isinstance(value, BaseModel):
+        return cast(V, value.model_copy(deep=True))
+    return copy.deepcopy(value)
+
+
 @dataclass
 class _InflightEntry:
-    lock: asyncio.Lock = field(default_factory=asyncio.Lock)
-    refcount: int = 0
+    task: asyncio.Task[tuple[bytes, bool, float]]
+    waiters: int = 0
 
 
 class DiskCache:
-    """Atomic flat-file disk cache with refcounted single-flight and stale-if-error."""
+    """Atomic flat-file disk cache with true single-flight task coalescing and stale-if-error."""
 
     def __init__(self, cache_dir: Path | str | None = None) -> None:
         self.cache_dir: Path = (
-            Path(cache_dir).expanduser()
-            if cache_dir is not None
-            else resolve_default_cache_dir()
+            Path(cache_dir).expanduser() if cache_dir is not None else resolve_default_cache_dir()
         )
         self._inflight: dict[str, _InflightEntry] = {}
 
     def _ensure_dir(self) -> Path:
+        created = not self.cache_dir.exists()
         self.cache_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
-        os.chmod(self.cache_dir, 0o700)
+        if created:
+            os.chmod(self.cache_dir, 0o700)
+            return self.cache_dir
+
+        st = self.cache_dir.stat()
+        is_sticky = bool(st.st_mode & 0o1000)
+        is_world_writable = bool(st.st_mode & 0o002)
+        if st.st_uid == os.geteuid() and not is_sticky and not is_world_writable:
+            os.chmod(self.cache_dir, 0o700)
         return self.cache_dir
 
     def _resolve_key_path(self, key: str) -> Path:
-        if (
-            not key
-            or key in {".", ".."}
-            or ".." in key
-            or not _VALID_KEY_RE.fullmatch(key)
-        ):
+        if not key or key in {".", ".."} or ".." in key or not _VALID_KEY_RE.fullmatch(key):
             raise ValueError(f"Invalid cache key: {key!r}")
 
         base = self.cache_dir.resolve()
@@ -74,17 +95,27 @@ class DiskCache:
         return candidate
 
     def get(self, key: str, ttl_seconds: float) -> tuple[bytes, bool, float] | None:
-        """Read cached bytes if present, returning (data, is_stale, age_seconds)."""
+        """Read cached bytes atomically from a single open descriptor."""
         path = self._resolve_key_path(key)
         try:
-            stat_result = path.stat()
-            data = path.read_bytes()
+            with path.open("rb") as f:
+                stat_result = os.fstat(f.fileno())
+                data = f.read()
         except FileNotFoundError:
             return None
 
         age = max(0.0, time.time() - stat_result.st_mtime)
         is_stale = age > ttl_seconds
         return data, is_stale, age
+
+    def get_mtime_and_size(self, key: str) -> tuple[float, int] | None:
+        """Return (st_mtime, st_size) for a cached key without reading its contents."""
+        path = self._resolve_key_path(key)
+        try:
+            stat_result = path.stat()
+        except FileNotFoundError:
+            return None
+        return stat_result.st_mtime, stat_result.st_size
 
     def put(self, key: str, data: bytes) -> Path:
         """Atomically write bytes to cache using a unique temp file and os.replace."""
@@ -118,55 +149,77 @@ class DiskCache:
         ttl_seconds: float,
         fetcher: Callable[[], Awaitable[bytes]],
     ) -> tuple[bytes, bool, float]:
-        """Return fresh cached bytes or coalesce a single fetch with stale-if-error fallback.
+        """Return fresh cached bytes or coalesce a single fetch task with stale-if-error fallback.
 
         Returns:
             (data, is_stale, stale_age_seconds) where stale_age_seconds is 0.0 when fresh.
         """
-        # Validate key immediately before any I/O or lock allocation
+        # Validate key immediately before any I/O or task allocation
         self._resolve_key_path(key)
 
-        cached = self.get(key, ttl_seconds)
+        cached = await asyncio.to_thread(self.get, key, ttl_seconds)
         if cached is not None and not cached[1]:
             return cached[0], False, 0.0
 
         entry = self._inflight.get(key)
-        if entry is None:
-            entry = _InflightEntry()
-            self._inflight[key] = entry
-        entry.refcount += 1
+        if entry is None or entry.task.done():
+            holder: list[_InflightEntry] = []
 
-        try:
-            async with entry.lock:
-                # Double-check after acquiring lock in case another waiter refreshed the cache
-                cached = self.get(key, ttl_seconds)
-                if cached is not None and not cached[1]:
-                    return cached[0], False, 0.0
-
+            async def _run_fetch() -> tuple[bytes, bool, float]:
                 try:
-                    fresh = await fetcher()
-                except Exception as exc:
-                    stale = self.get(key, ttl_seconds)
-                    if stale is not None:
-                        logger.warning(
-                            "Fetch failed for cache key %s (%s); serving stale data (age=%.1fs)",
-                            key,
-                            type(exc).__name__,
-                            stale[2],
-                        )
-                        return stale[0], True, stale[2]
-                    raise
+                    fresh_check = await asyncio.to_thread(self.get, key, ttl_seconds)
+                    if fresh_check is not None and not fresh_check[1]:
+                        return fresh_check[0], False, 0.0
 
-                self.put(key, fresh)
-                return fresh, False, 0.0
+                    try:
+                        fresh = await fetcher()
+                    except Exception as exc:
+                        stale = await asyncio.to_thread(self.get, key, ttl_seconds)
+                        if stale is not None:
+                            logger.warning(
+                                "Fetch failed for cache key %s (%s); serving stale data "
+                                "(age=%.1fs)",
+                                key,
+                                type(exc).__name__,
+                                stale[2],
+                            )
+                            return stale[0], True, stale[2]
+                        raise
+
+                    try:
+                        await asyncio.to_thread(self.put, key, fresh)
+                    except OSError as exc:
+                        logger.warning(
+                            "Failed to persist cache key %s to disk (%s); serving fresh data "
+                            "without caching",
+                            key,
+                            exc,
+                        )
+                    return fresh, False, 0.0
+                finally:
+                    if holder and self._inflight.get(key) is holder[0]:
+                        self._inflight.pop(key, None)
+
+            task = asyncio.create_task(_run_fetch())
+            entry = _InflightEntry(task=task)
+            holder.append(entry)
+            self._inflight[key] = entry
+
+        entry.waiters += 1
+        try:
+            return await asyncio.shield(entry.task)
         finally:
-            entry.refcount -= 1
-            if entry.refcount == 0:
-                self._inflight.pop(key, None)
+            entry.waiters -= 1
+            if entry.waiters == 0:
+                if not entry.task.done():
+                    entry.task.add_done_callback(_consume_task_exception)
+                    entry.task.cancel()
+                if self._inflight.get(key) is entry:
+                    self._inflight.pop(key, None)
 
 
 class TTLLRUCache(Generic[K, V]):
-    """Bounded in-memory LRU cache with per-entry TTL and zero per-key lock registry."""
+    """Bounded in-memory LRU cache with per-entry TTL and defensive deep-copy isolation."""
 
     def __init__(
         self,
@@ -184,6 +237,11 @@ class TTLLRUCache(Generic[K, V]):
         self._clock = clock
         self._store: OrderedDict[K, tuple[float, V]] = OrderedDict()
 
+    def _purge_expired(self, now: float) -> None:
+        expired = [k for k, (exp, _) in self._store.items() if now >= exp]
+        for k in expired:
+            self._store.pop(k, None)
+
     def get(self, key: K) -> V | None:
         entry = self._store.get(key)
         if entry is None:
@@ -193,15 +251,19 @@ class TTLLRUCache(Generic[K, V]):
             self._store.pop(key, None)
             return None
         self._store.move_to_end(key)
-        return value
+        return _clone_value(value)
 
     def set(self, key: K, value: V, ttl_seconds: float | None = None) -> None:
         ttl = self.ttl_seconds if ttl_seconds is None else ttl_seconds
-        expires_at = self._clock() + ttl
-        self._store[key] = (expires_at, value)
+        if ttl <= 0:
+            raise ValueError("ttl_seconds must be > 0")
+        now = self._clock()
+        self._store[key] = (now + ttl, _clone_value(value))
         self._store.move_to_end(key)
-        while len(self._store) > self.maxsize:
-            self._store.popitem(last=False)
+        if len(self._store) > self.maxsize:
+            self._purge_expired(now)
+            while len(self._store) > self.maxsize:
+                self._store.popitem(last=False)
 
     def set_if_cacheable(
         self,
@@ -227,18 +289,16 @@ class TTLLRUCache(Generic[K, V]):
         self._store.clear()
 
     def __len__(self) -> int:
-        now = self._clock()
-        expired = [k for k, (exp, _) in self._store.items() if now >= exp]
-        for k in expired:
-            self._store.pop(k, None)
+        self._purge_expired(self._clock())
         return len(self._store)
 
     def __contains__(self, key: object) -> bool:
-        entry = self._store.get(key)  # type: ignore[arg-type]
-        if entry is None:
+        if key not in self._store:
             return False
-        if self._clock() >= entry[0]:
-            self._store.pop(key, None)  # type: ignore[arg-type]
+        typed_key = cast(K, key)
+        expires_at, _ = self._store[typed_key]
+        if self._clock() >= expires_at:
+            self._store.pop(typed_key, None)
             return False
         return True
 

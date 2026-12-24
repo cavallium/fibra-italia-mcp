@@ -2,28 +2,35 @@
 
 import pytest
 
+from fibra_italia_mcp.models import MunicipalityRef
 from fibra_italia_mcp.normalization import (
     SARDEGNA_PROV_SIGLE,
     CivicKey,
+    extract_dug_and_body,
+    generate_street_query_variants,
+    is_ascii_digits,
     normalize_civico,
     normalize_dug_prefix,
+    normalize_iso_date,
     normalize_istat_code,
     normalize_street,
     normalize_text,
     parse_address_and_civico,
     street_body_tokens,
     street_match_score,
-    token_overlap_score,
 )
 
 
 class TestTextAndDugNormalization:
     def test_strip_accents_and_lowercase(self) -> None:
         assert normalize_text("Forlì-Cesena") == "forli cesena"
-        assert normalize_text("Città Sant’Angelo") == "citta sant angelo"
+        assert normalize_text("Città Sant\u2019Angelo") == "citta sant angelo"
         assert normalize_text("L'Aquila") == "l aquila"
-        assert normalize_text("L’Aquila") == "l aquila"
+        assert normalize_text("L\u2019Aquila") == "l aquila"
         assert normalize_text("   Reggio   nell'Emilia  ") == "reggio nell emilia"
+        assert normalize_text("Via 1º Maggio") == "via 1 maggio"
+        assert normalize_text("Via 1° Maggio") == "via 1 maggio"
+        assert normalize_text("Via 1ª Traversa") == "via 1 traversa"
 
     @pytest.mark.parametrize(
         ("raw", "expected"),
@@ -48,45 +55,101 @@ class TestTextAndDugNormalization:
         assert normalize_dug_prefix(raw) == expected
         assert normalize_street(raw) == expected
 
-    def test_token_overlap_score(self) -> None:
-        assert token_overlap_score("Via Torino", "v. torino", street_mode=True) == 1.0
-        assert token_overlap_score("Via Roma", "Via Roma Nord", street_mode=True) == pytest.approx(
-            2 / 3
-        )
-        assert token_overlap_score("Via Roma", "Corso Italia", street_mode=True) == 0.0
-        assert token_overlap_score("", "Via Roma") == 0.0
+    def test_extract_dug_and_body(self) -> None:
+        assert extract_dug_and_body("v. Roma") == ("via", "roma")
+        assert extract_dug_and_body("P.zza del Duomo") == ("piazza", "del duomo")
+        assert extract_dug_and_body("SS 16 Adriatica") == ("strada statale", "16 adriatica")
+        assert extract_dug_and_body("Garibaldi") == ("", "garibaldi")
+        assert extract_dug_and_body("Via") == ("via", "")
+        assert extract_dug_and_body("   ") == ("", "")
+
+    def test_generate_street_query_variants(self) -> None:
+        calzaiuoli = generate_street_query_variants("Via dei Calzaiuoli")
+        assert calzaiuoli[0] == "via dei calzaiuoli"
+        assert "via calzaiuoli" in calzaiuoli
+        assert "calzaiuoli" in calzaiuoli
+        assert len(calzaiuoli) <= 4
+        assert len(calzaiuoli) == len(set(calzaiuoli))
+
+        venti = generate_street_query_variants("Via 20 Settembre")
+        assert venti[0] == "via 20 settembre"
+        assert "via xx settembre" in venti
+        assert "20 settembre" in venti
+        assert len(venti) <= 4
+
+        ventesimo = generate_street_query_variants("Via XX Settembre")
+        assert ventesimo[0] == "via xx settembre"
+        assert "via 20 settembre" in ventesimo
+        assert len(ventesimo) <= 4
+
+        primo = generate_street_query_variants("v. 1º Maggio")
+        assert primo[0] == "via 1 maggio"
+        assert "via i maggio" in primo
+        assert len(primo) <= 4
+
+        assert generate_street_query_variants("") == []
 
     def test_street_body_tokens_strips_dug_and_stop_particles(self) -> None:
-        assert street_body_tokens("Via San Marco") == frozenset({"marco"})
+        assert street_body_tokens("Via San Marco") == frozenset({"san", "marco"})
+        assert street_body_tokens("Via Monte Rosa") == frozenset({"monte", "rosa"})
         assert street_body_tokens("Via del Corso") == frozenset({"corso"})
+        assert street_body_tokens("Via dei Calzaiuoli") == frozenset({"calzaiuoli"})
         assert street_body_tokens("Strada Statale 16 Adriatica") == frozenset({"16", "adriatica"})
         assert street_body_tokens("Circonvallazione Gianicolense") == frozenset({"gianicolense"})
         assert street_body_tokens("Fondamenta dei Vetrai") == frozenset({"vetrai"})
         # Fallback to full body tokens when street consists solely of stop-words
-        assert street_body_tokens("Via San") == frozenset({"san"})
-        assert street_body_tokens("Via Monte") == frozenset({"monte"})
+        assert street_body_tokens("Via dei") == frozenset({"dei"})
 
     def test_street_match_score_rejects_false_positives_and_accepts_true_matches(self) -> None:
-        # CR-4 negative regressions
+        # Conflicting DUGs must NEVER match (R2A-2 / R2B-2)
+        assert street_match_score("Via Roma", "Piazza Roma") == 0.0
+        assert street_match_score("Via Roma", "Viale Roma") == 0.0
+        assert street_match_score("Via Roma", "Corso Roma") == 0.0
+        assert street_match_score("Via Roma", "Piazza Roma Antica") == 0.0
+
+        # Non-stripped distinctive tokens (san/monte/ponte/don) prevent false subset matches
+        assert street_match_score("Via San Giuseppe", "Via Giuseppe Verdi") < 0.75
+        assert street_match_score("Via Monte Rosa", "Via Rosa Luxemburg") < 0.75
+        assert street_match_score("Via San Marco", "Via San Paolo") < 0.75
+
+        # Numeric mismatches & unrelated streets
         assert street_match_score("Strada Statale 16", "Strada Statale 18") == 0.0
         assert (
-            street_match_score("Strada Statale 16 Adriatica", "Strada Statale 18 Adriatica")
-            == 0.0
+            street_match_score("Strada Statale 16 Adriatica", "Strada Statale 18 Adriatica") == 0.0
         )
-        assert street_match_score("Via San Marco", "Via San Paolo") == 0.0
+        assert street_match_score("Corso Umberto I", "Corso Umberto II") == 0.0
         assert street_match_score("Via del Corso", "Via del Campo") == 0.0
         assert street_match_score("Via Giacomo Matteotti", "Via Giacomo Leopardi") < 0.75
         assert street_match_score("Via Roma", "Via Milano") == 0.0
+        assert street_match_score("Via Torino", "Via Torinotto") == 0.0
 
-        # True positives
+        # Roman <-> Arabic & ordinal true positives (R2A-8)
+        assert street_match_score("Via XX Settembre", "Via 20 Settembre") == 1.0
+        assert street_match_score("Via IV Novembre", "Via 4 Novembre") == 1.0
+        assert street_match_score("Via XXV Aprile", "Via 25 Aprile") == 1.0
+        assert street_match_score("Via 1º Maggio", "Via 1° Maggio") == 1.0
+        assert street_match_score("Via I Maggio", "Via 1° Maggio") == 1.0
+        assert street_match_score("Via dei Calzaiuoli", "Via Calzaiuoli") == 1.0
+
+        # Standard true positives
         assert street_match_score("Via Torino", "v. torino") == 1.0
+        assert street_match_score("Via Garibaldi", "Via Giuseppe Garibaldi") >= 0.75
         assert street_match_score("Via Verdi", "Via Giuseppe Verdi") >= 0.75
         assert street_match_score("Corso Umberto I", "Corso Umberto") >= 0.75
         assert street_match_score("SS 16", "Strada Statale 16 Adriatica") >= 0.75
         assert street_match_score("Via del Corso", "VIA DEL CORSO") == 1.0
 
 
-class TestIstatAndSardegna:
+class TestIstatDateAndSardegna:
+    def test_is_ascii_digits(self) -> None:
+        assert is_ascii_digits("015146") is True
+        assert is_ascii_digits("0") is True
+        assert is_ascii_digits("") is False
+        assert is_ascii_digits("\u0660\u0661\u0665\u0661\u0664\u0666") is False
+        assert is_ascii_digits("\uff11\uff15\uff11\uff14\uff16") is False
+        assert is_ascii_digits("²") is False
+        assert is_ascii_digits("12a") is False
+
     def test_normalize_istat_code(self) -> None:
         assert normalize_istat_code("15146") == "015146"
         assert normalize_istat_code(15146) == "015146"
@@ -94,10 +157,66 @@ class TestIstatAndSardegna:
         assert normalize_istat_code(" 113017 ") == "113017"
         assert normalize_istat_code("90047") == "090047"
 
-    @pytest.mark.parametrize("bad", ["", "   ", "abc", "1234567", "-15146"])
+    @pytest.mark.parametrize(
+        "bad",
+        [
+            "",
+            "   ",
+            "abc",
+            "1234567",
+            "-15146",
+            "\u0660\u0661\u0665\u0661\u0664\u0666",
+            "\uff11\uff15\uff11\uff14\uff16",
+            "15²46",
+        ],
+    )
     def test_normalize_istat_code_rejects_invalid(self, bad: str) -> None:
-        with pytest.raises(ValueError):
+        with pytest.raises(ValueError, match="Invalid ISTAT municipality code"):
             normalize_istat_code(bad)
+
+    @pytest.mark.parametrize("wrong_type", [None, 12.3, True, ["015146"]])
+    def test_normalize_istat_code_rejects_wrong_type(self, wrong_type: object) -> None:
+        with pytest.raises(TypeError, match="must be str or int"):
+            normalize_istat_code(wrong_type)  # type: ignore[arg-type]
+
+    def test_municipality_ref_rejects_non_ascii_istat(self) -> None:
+        with pytest.raises(ValueError, match="Invalid ISTAT municipality code"):
+            MunicipalityRef(
+                codice_istat="٠١٥١٤٦",
+                comune="Milano",
+                provincia="Milano",
+                sigla_provincia="MI",
+                regione="Lombardia",
+                codice_regione="03",
+                codice_catastale="F205",
+            )
+
+    @pytest.mark.parametrize(
+        ("raw", "expected"),
+        [
+            ("2026-09-30", "2026-09-30"),
+            ("2026-09-30T14:22:00Z", "2026-09-30"),
+            ("05/10/2026", "2026-10-05"),
+            ("18/06/2026", "2026-06-18"),
+            ("6/18/26", "2026-06-18"),
+            ("6/5/26", "2026-06-05"),
+            ("6/18/2026", "2026-06-18"),
+            ("05-10-2026", "2026-10-05"),
+            ("Q3 2026", "Q3 2026"),
+            ("31/02/2026", "31/02/2026"),
+            ("", None),
+            ("   ", None),
+            ("-", None),
+            ("--", None),
+            (None, None),
+        ],
+    )
+    def test_normalize_iso_date(self, raw: str | None, expected: str | None) -> None:
+        assert normalize_iso_date(raw) == expected
+
+    def test_normalize_iso_date_explicit_us_preference(self) -> None:
+        assert normalize_iso_date("6/5/2026", prefer_day_first=False) == "2026-06-05"
+        assert normalize_iso_date("6/5/2026", prefer_day_first=True) == "2026-05-06"
 
     def test_sardegna_prov_sigle_contains_historic_and_2026(self) -> None:
         assert isinstance(SARDEGNA_PROV_SIGLE, frozenset)
@@ -129,7 +248,17 @@ class TestCivicKeyNormalization:
             ("10 N", CivicKey("10", "", "N")),
             ("10/N", CivicKey("10", "", "N")),
             ("n. 10/A", CivicKey("10", "A", "")),
+            ("n° 10", CivicKey("10", "", "")),
+            ("nº 10", CivicKey("10", "", "")),
+            ("num. 10", CivicKey("10", "", "")),
+            ("num 10/A", CivicKey("10", "A", "")),
+            ("civ. 10", CivicKey("10", "", "")),
+            ("#10", CivicKey("10", "", "")),
             ("10/A rosso", CivicKey("10", "A", "R")),
+            ("10/A/R", CivicKey("10", "A", "R")),
+            ("10/1/A", CivicKey("10", "1/A", "")),
+            ("sn", CivicKey("SNC", "", "")),
+            ("s.n.", CivicKey("SNC", "", "")),
             ("10 int. 3", CivicKey("10", "", "")),
         ],
     )
@@ -156,10 +285,30 @@ class TestCivicKeyNormalization:
         assert normalize_civico("1") != normalize_civico("11")
         assert normalize_civico("2") != normalize_civico("2/A")
 
-    @pytest.mark.parametrize("bad", ["", "   ", "abc", "/A"])
+    @pytest.mark.parametrize(
+        "bad",
+        [
+            "",
+            "   ",
+            "abc",
+            "/A",
+            "10\nrosso",
+            "10\r\n",
+            "10\tA",
+            "10; DROP",
+            "10/A;B",
+            "10@A",
+            "\u0661\u0660",
+            "10/\u0661",
+        ],
+    )
     def test_normalize_civico_invalid(self, bad: str) -> None:
-        with pytest.raises(ValueError):
+        with pytest.raises(ValueError, match="Invalid civic number"):
             normalize_civico(bad)
+
+    def test_normalize_civico_wrong_type_raises_type_error(self) -> None:
+        with pytest.raises(TypeError, match="Civic number must be a string"):
+            normalize_civico(10)  # type: ignore[arg-type]
 
 
 class TestParseAddressAndCivico:
@@ -327,3 +476,75 @@ class TestParseAddressAndCivico:
         assert p_rosso.street == "Via Balbi"
         assert p_rosso.civic_key == CivicKey("10", "", "R")
         assert p_rosso.unit_info == "int. 2"
+
+    def test_round2_civic_label_ordinal_multislash_sn_and_highway_cases(self) -> None:
+        # Explicit civico leading label stripped
+        p_label = parse_address_and_civico("Via Roma", civico="n. 10")
+        assert p_label.civico == "10"
+        assert p_label.civic_key == CivicKey("10", "", "")
+
+        p_label_deg = parse_address_and_civico("Via Roma", civico="n° 10/A int. 2")
+        assert p_label_deg.civico == "10/A"
+        assert p_label_deg.civic_key == CivicKey("10", "A", "")
+        assert p_label_deg.unit_info == "int. 2"
+
+        # Ordinal floor unit qualifiers
+        p_floor_deg = parse_address_and_civico("Via Roma 10 piano 1°")
+        assert p_floor_deg.street == "Via Roma"
+        assert p_floor_deg.civico == "10"
+        assert p_floor_deg.unit_info == "piano 1°"
+
+        p_floor_ord = parse_address_and_civico("Via Roma 10 piano 1º")
+        assert p_floor_ord.street == "Via Roma"
+        assert p_floor_ord.civico == "10"
+        assert p_floor_ord.unit_info == "piano 1º"
+
+        # Multi-slash civici
+        p_slash_r = parse_address_and_civico("Via Roma 10/A/R")
+        assert p_slash_r.street == "Via Roma"
+        assert p_slash_r.civico == "10/A/R"
+        assert p_slash_r.civic_key == CivicKey("10", "A", "R")
+
+        p_slash_num = parse_address_and_civico("Via Roma 10/1/A")
+        assert p_slash_num.street == "Via Roma"
+        assert p_slash_num.civico == "10/1/A"
+        assert p_slash_num.civic_key == CivicKey("10", "1/A", "")
+
+        # sn / s.n. inline
+        p_sn = parse_address_and_civico("Via Campagna sn")
+        assert p_sn.street == "Via Campagna"
+        assert p_sn.civic_key == CivicKey("SNC", "", "")
+
+        p_sndot = parse_address_and_civico("Via Campagna s.n.")
+        assert p_sndot.street == "Via Campagna"
+        assert p_sndot.civic_key == CivicKey("SNC", "", "")
+
+        # Space-separated exponent/color + unit
+        p_space_exp = parse_address_and_civico("Via Roma 10 A int. 3")
+        assert p_space_exp.street == "Via Roma"
+        assert p_space_exp.civico == "10 A"
+        assert p_space_exp.civic_key == CivicKey("10", "A", "")
+        assert p_space_exp.unit_info == "int. 3"
+
+        p_bis_rosso = parse_address_and_civico("Via Roma 10 bis rosso int. 3")
+        assert p_bis_rosso.street == "Via Roma"
+        assert p_bis_rosso.civico == "10 bis rosso"
+        assert p_bis_rosso.civic_key == CivicKey("10", "BIS", "R")
+        assert p_bis_rosso.unit_info == "int. 3"
+
+        # Highway km marker must NOT be split as civico
+        p_km = parse_address_and_civico("Strada Statale 16 km 5")
+        assert p_km.street == "Strada Statale 16 km 5"
+        assert p_km.civico is None
+        assert p_km.civic_key is None
+
+        # Numbered highway DUG + trailing civico splits cleanly while bare highway stays unsplit
+        p_ss = parse_address_and_civico("Strada Statale 16 14")
+        assert p_ss.street == "Strada Statale 16"
+        assert p_ss.civico == "14"
+        assert p_ss.civic_key == CivicKey("14", "", "")
+
+        p_sp = parse_address_and_civico("Strada Provinciale 42 5")
+        assert p_sp.street == "Strada Provinciale 42"
+        assert p_sp.civico == "5"
+        assert p_sp.civic_key == CivicKey("5", "", "")
