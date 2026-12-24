@@ -1810,3 +1810,332 @@ async def test_r4d2_r4b3_r4b5_r4b7_r4c2_bul_none_city_fallbacks_empty_cache_date
     async with create_stateless_client() as client:
         bul_bad = BulClient(client, bad_cache)
         assert await bul_bad._resolve_city_id_from_cached_regions(OLBIA_2026_REF) is None
+
+
+async def test_r5b1_r5b2_connetti_absent_historic_transfer_and_civic_lot_fallback(
+    tmp_path: Path,
+) -> None:
+    """R5B-1 & R5B-2: absent 099030 resolves historic 041033 and uses Marche lot fallback."""
+    # comuni.csv has ONLY historic 041033 (Montecopiolo, Marche) — 099030 stub is completely absent
+    comuni_csv = (
+        "procom2021,comune,regione,istatRegione,"
+        "piano-italia-1-giga_connesso,piano-italia-1-giga_in-esecuzione,"
+        "piano-italia-1-giga_in-progettazione,piano-italia-1-giga_da-bando,"
+        "piano-italia-1-giga_attivo,piano-italia-1-giga_annullato\n"
+        "41033,Montecopiolo,Marche,11,50,20,10,5,0,1\n"
+    )
+    lotti_csv = (
+        "lotto,istatRegione,regione,operatore,valore,obiettivo\n"
+        "3,11,Marche,FiberCop S.p.A.,100000000,50000\n"
+        "9,08,Emilia-Romagna,Open Fiber S.p.A.,200000000,90000\n"
+    )
+    # Row 1 has empty lotto; Row 2 has unlisted lotto "99" — both must fall back to Marche (Lot 3)
+    civici_csv = (
+        "pianoKey,codiceUnivoco,lotto,regione,provincia,comune,procom2021,"
+        "denominazione,categoria,indirizzo,stato,statoEsitoWalkin,"
+        "dataAttivazione,istatRegione,indirizzoFull,statoOperativo1G\n"
+        "piano-italia-1-giga,150410330000001,,Marche,PU,Montecopiolo,41033,,,VIA ROMA 1,"
+        "Connesso,Esistente,2026-06-01,11,VIA ROMA 1 MONTECOPIOLO PU,Vendibile\n"
+        "piano-italia-1-giga,150410330000002,99,Marche,PU,Montecopiolo,41033,,,VIA ROMA 2,"
+        "Connesso,Esistente,2026-06-01,11,VIA ROMA 2 MONTECOPIOLO PU,Vendibile\n"
+    )
+    montecopiolo_ref = make_municipality(
+        codice_istat="099030",
+        comune="Montecopiolo",
+        provincia="Rimini",
+        sigla_provincia="RN",
+        regione="Emilia-Romagna",
+        codice_regione="08",
+        codice_catastale="F478",
+    )
+    with respx.mock(assert_all_called=True) as mock:
+        mock.get(CONNETTI_COMUNI_URL).mock(return_value=httpx.Response(200, text=comuni_csv))
+        mock.get(CONNETTI_LOTTI_URL).mock(return_value=httpx.Response(200, text=lotti_csv))
+        mock.get(CONNETTI_COMUNE_CIVICI_URL.format(procom="41033")).mock(
+            return_value=httpx.Response(200, text=civici_csv)
+        )
+        async with create_stateless_client() as client:
+            connetti = ConnettiClient(client, DiskCache(tmp_path))
+            stats, procom = await connetti.get_municipality_stats(montecopiolo_ref)
+            assert stats.status == "ok"
+            assert procom == "41033"
+            assert stats.procom_2021 == "041033"
+            assert stats.lot_id == "3"
+            assert stats.assigned_operator == "FiberCop"
+            assert any("historic" in c.lower() for c in stats.caveats)
+
+            r_empty_lot = await connetti.check_address(montecopiolo_ref, "Via Roma", CivicKey("1"))
+            r_unlisted_lot = await connetti.check_address(
+                montecopiolo_ref, "Via Roma", CivicKey("2")
+            )
+
+    assert r_empty_lot.status == "ok"
+    assert r_empty_lot.wholesalers == ["FiberCop"]
+    assert r_empty_lot.details["lotto"] == "3"
+
+    # R5B-2: unlisted row_lot="99" MUST fall back to Marche (FiberCop), NEVER Emilia-Romagna!
+    assert r_unlisted_lot.status == "ok"
+    assert r_unlisted_lot.wholesalers == ["FiberCop"]
+    assert r_unlisted_lot.details["lotto"] == "99"
+
+
+async def test_r5b3_connetti_s3_403_vs_waf_403_and_missing_csv_caveat(tmp_path: Path) -> None:
+    """R5B-3: distinguish S3 missing-object 403 from generic WAF 403; add caveat on missing CSV."""
+    with respx.mock(assert_all_called=True) as mock:
+        mock.get(CONNETTI_COMUNI_URL).mock(return_value=httpx.Response(200, text=SAMPLE_COMUNI_CSV))
+        mock.get(CONNETTI_LOTTI_URL).mock(return_value=httpx.Response(200, text=SAMPLE_LOTTI_CSV))
+        # Zogno (16246, civici_total > 0): 1st call returns generic WAF 403 -> uncached error!
+        # 2nd call returns S3 403 via Server: AmazonS3 header -> cached not_found + caveat!
+        zogno_route = mock.get(CONNETTI_COMUNE_CIVICI_URL.format(procom="16246")).mock(
+            side_effect=[
+                httpx.Response(
+                    403,
+                    headers={"Server": "cloudflare"},
+                    text="Access denied by rate limiter",
+                ),
+                httpx.Response(403, headers={"Server": "AmazonS3"}, text=""),
+            ]
+        )
+        # Olbia (90047, civici_total > 0): genuine 404 -> cached not_found + explanatory caveat
+        olbia_route = mock.get(CONNETTI_COMUNE_CIVICI_URL.format(procom="90047")).mock(
+            return_value=httpx.Response(404)
+        )
+        async with create_stateless_client() as client:
+            connetti = ConnettiClient(client, DiskCache(tmp_path))
+
+            waf_res = await connetti.check_address(ZOGNO_REF, "Via Ripa", CivicKey("1"))
+            assert waf_res.status == "error"
+            assert zogno_route.call_count == 1
+
+            # Because WAF 403 was NOT negative-cached, next call hits upstream and gets S3 403
+            s3_res = await connetti.check_address(ZOGNO_REF, "Via Ripa", CivicKey("1"))
+            assert s3_res.status == "not_found"
+            assert zogno_route.call_count == 2
+            assert any("per-comune CSV was not available" in c for c in s3_res.caveats)
+
+            # Cached S3 403 hit preserves caveat without extra HTTP request
+            s3_cached = await connetti.check_address(ZOGNO_REF, "Via Ripa", CivicKey("2"))
+            assert s3_cached.status == "not_found"
+            assert zogno_route.call_count == 2
+            assert any("per-comune CSV was not available" in c for c in s3_cached.caveats)
+
+            # Genuine 404 with civici_total > 0 also emits caveat on cold & cached hit
+            nf1 = await connetti.check_address(OLBIA_2026_REF, "Corso Umberto", CivicKey("1"))
+            nf2 = await connetti.check_address(OLBIA_2026_REF, "Corso Umberto", CivicKey("2"))
+            assert nf1.status == "not_found"
+            assert nf2.status == "not_found"
+            assert olbia_route.call_count == 1
+            assert any("per-comune CSV was not available" in c for c in nf1.caveats)
+            assert any("per-comune CSV was not available" in c for c in nf2.caveats)
+
+
+async def test_r5b4_connetti_concurrent_cold_per_comune_coalesces_fetch_and_parse(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R5B-4: concurrent cold per-comune calls coalesce both HTTP fetch and CSV parsing."""
+    import asyncio
+    from collections import OrderedDict
+
+    from fibra_italia_mcp.cache import CachedDatasetLoader
+    from fibra_italia_mcp.sources import connetti as connetti_mod
+
+    parse_calls = 0
+    orig_parse = connetti_mod._parse_comune_civici_csv
+
+    def _counting_parse(data: bytes) -> list[dict[str, str]]:
+        nonlocal parse_calls
+        parse_calls += 1
+        return orig_parse(data)
+
+    monkeypatch.setattr(connetti_mod, "_parse_comune_civici_csv", _counting_parse)
+
+    with respx.mock(assert_all_called=True) as mock:
+        mock.get(CONNETTI_COMUNI_URL).mock(return_value=httpx.Response(200, text=SAMPLE_COMUNI_CSV))
+        mock.get(CONNETTI_LOTTI_URL).mock(return_value=httpx.Response(200, text=SAMPLE_LOTTI_CSV))
+        civici_route = mock.get(CONNETTI_COMUNE_CIVICI_URL.format(procom="16246")).mock(
+            return_value=httpx.Response(200, text=SAMPLE_ZOGNO_CIVICI_CSV)
+        )
+        async with create_stateless_client() as client:
+            connetti = ConnettiClient(client, DiskCache(tmp_path / "cold"))
+            assert isinstance(connetti._comune_loaders, OrderedDict)
+            results = await asyncio.gather(
+                *(connetti.check_address(ZOGNO_REF, "Via Ripa", CivicKey("1")) for _ in range(5))
+            )
+            assert len(connetti._comune_loaders) == 1
+            assert isinstance(next(iter(connetti._comune_loaders.values())), CachedDatasetLoader)
+
+    assert all(r.status == "ok" for r in results)
+    assert civici_route.call_count == 1
+    assert parse_calls == 1
+
+    # Also verify bounded LRU eviction at maxsize=32
+    async with create_stateless_client() as client:
+        connetti_lru = ConnettiClient(client, DiskCache(tmp_path / "lru"))
+        for idx in range(40):
+            connetti_lru._get_comune_loader(f"connetti_comune_{idx}.csv")
+        assert len(connetti_lru._comune_loaders) == 32
+        assert "connetti_comune_0.csv" not in connetti_lru._comune_loaders
+        assert "connetti_comune_39.csv" in connetti_lru._comune_loaders
+
+
+def test_r5d6_r5d9_connetti_oversized_cell_cap_and_pa_text_fallback() -> None:
+    """R5D-6 & R5D-9: oversized CSV cells skipped safely; _pa_key_for_municipality text fallback."""
+    from fibra_italia_mcp.sources.connetti import _pa_key_for_municipality
+
+    huge_addr = "VIA " + ("ROMA " * 1000) + "1"
+    rows = [
+        {"indirizzo": huge_addr, "stato": "Connesso", "statooperativo1g": "Vendibile"},
+        {"indirizzo": "", "indirizzofull": huge_addr, "stato": "Connesso"},
+        {"indirizzo": "VIA RIPA 1", "stato": "Connesso", "statooperativo1g": "Vendibile"},
+    ]
+    matched = ConnettiClient._find_best_civic_row(rows, ZOGNO_REF, "Via Ripa", CivicKey("1"))
+    assert matched is not None
+    assert matched["indirizzo"] == "VIA RIPA 1"
+
+    # Oversized-only rows return None cleanly
+    assert (
+        ConnettiClient._find_best_civic_row(rows[:2], ZOGNO_REF, "Via Roma", CivicKey("1")) is None
+    )
+
+    # R5D-9: _pa_key_for_municipality text fallback without sigla_provincia
+    assert (
+        _pa_key_for_municipality(
+            regione="Trentino-Alto Adige",
+            istat_regione="04",
+            provincia="Bolzano",
+        )
+        == "pa bolzano"
+    )
+    assert (
+        _pa_key_for_municipality(
+            regione="Trentino-Alto Adige",
+            istat_regione="4",
+            provincia="Bozen",
+        )
+        == "pa bolzano"
+    )
+    assert (
+        _pa_key_for_municipality(
+            regione="Alto Adige",
+            istat_regione="",
+            provincia="",
+        )
+        == "pa bolzano"
+    )
+    assert (
+        _pa_key_for_municipality(
+            regione="Trentino-Alto Adige",
+            istat_regione="04",
+            provincia="Trento",
+        )
+        == "pa trento"
+    )
+    assert (
+        _pa_key_for_municipality(
+            regione="Trentino-Alto Adige",
+            istat_regione="04",
+            provincia="",
+        )
+        is None
+    )
+    assert (
+        _pa_key_for_municipality(
+            regione="Lombardia",
+            istat_regione="03",
+            provincia="Bolzano",
+        )
+        is None
+    )
+
+
+async def test_r5b8_r5d9_bul_cleaners_city_id_cache_expiry_and_corrupt_cached_json(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R5B-8 & R5D-9: strict BUL cleaners, city-ID cache expiry/purge, corrupt cached JSON."""
+    from fibra_italia_mcp.sources import bul as bul_mod
+    from fibra_italia_mcp.sources.bul import _clean_bul_id, _clean_name_str, _clean_str
+
+    # R5B-8: _clean_bul_id rejects placeholders, leading hyphens, negative numbers, non-finite
+    for bad_id in (
+        "-",
+        "--",
+        "null",
+        "NULL",
+        "none",
+        "None",
+        "na",
+        "NA",
+        "n/a",
+        "N/A",
+        "-1",
+        "-abc",
+        -1,
+        -5.0,
+        float("nan"),
+        float("inf"),
+        float("-inf"),
+        1.5,
+        True,
+        False,
+        {},
+        [],
+    ):
+        assert _clean_bul_id(bad_id) is None, f"Expected None for {bad_id!r}"
+    assert _clean_bul_id(1168) == "1168"
+    assert _clean_bul_id(1168.0) == "1168"
+    assert _clean_bul_id("abc-123") == "abc-123"
+    assert _clean_bul_id(0) == "0"
+
+    # R5B-8: _clean_str & _clean_name_str reject non-finite floats; _clean_name_str filters null/na
+    for non_finite in (float("nan"), float("inf"), float("-inf")):
+        assert _clean_str(non_finite) is None
+        assert _clean_name_str(non_finite) is None
+    for name_placeholder in ("null", "NULL", "n/a", "N/A", "na", "NA", "-", "--"):
+        assert _clean_name_str(name_placeholder) is None
+    assert _clean_name_str("None") == "None"
+    assert _clean_name_str("none") == "none"
+
+    # R5D-9: city-ID cache expiry and expired-entry purge when exceeding maxsize
+    now_val = [1000.0]
+    monkeypatch.setattr(bul_mod.time, "monotonic", lambda: now_val[0])
+    cache = DiskCache(tmp_path / "exp")
+    async with create_stateless_client() as client:
+        bul = BulClient(client, cache)
+        bul._set_resolved_city_id("001001", "1001")
+        assert bul._get_resolved_city_id("001001") == "1001"
+        now_val[0] += bul_mod.BUL_TTL_SECONDS + 1.0
+        assert bul._get_resolved_city_id("001001") is None
+
+        # Fill past _RESOLVED_CITY_IDS_MAXSIZE with expired entries, then insert 1 fresh entry
+        monkeypatch.setattr(bul_mod, "_RESOLVED_CITY_IDS_MAXSIZE", 3)
+        bul._set_resolved_city_id("001001", "1")
+        bul._set_resolved_city_id("001002", "2")
+        bul._set_resolved_city_id("001003", "3")
+        now_val[0] += bul_mod.BUL_TTL_SECONDS + 1.0
+        bul._set_resolved_city_id("001004", "4")
+        assert list(bul._resolved_city_ids.keys()) == ["001004"]
+
+    # R5D-9: corrupt cached regions JSON, corrupt cached cities JSON, and ValueError from cache.get
+    corrupt_cache = DiskCache(tmp_path / "corrupt")
+    corrupt_cache.put("bul_regions.json", b"{not-json")
+    async with create_stateless_client() as client:
+        bul_c = BulClient(client, corrupt_cache)
+        assert await bul_c._resolve_city_id_from_cached_regions(OLBIA_2026_REF) is None
+
+        # Valid regions JSON, corrupt region cities JSON -> returns None
+        corrupt_cache.put("bul_regions.json", json.dumps([{"id": 20, "name": "Sardegna"}]).encode())
+        corrupt_cache.put("bul_region_20_cities.json", b"{corrupt-cities")
+        assert await bul_c._resolve_city_id_from_cached_regions(OLBIA_2026_REF) is None
+
+        # ValueError raised by cache.get for region cities key -> caught and returns None
+        orig_get = corrupt_cache.get
+
+        def _raising_get(key: str, ttl: float) -> tuple[bytes, bool, float] | None:
+            if key == "bul_region_20_cities.json":
+                raise ValueError("invalid key")
+            return orig_get(key, ttl)
+
+        monkeypatch.setattr(corrupt_cache, "get", _raising_get)
+        assert await bul_c._resolve_city_id_from_cached_regions(OLBIA_2026_REF) is None

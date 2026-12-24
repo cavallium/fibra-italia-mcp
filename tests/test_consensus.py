@@ -518,6 +518,62 @@ class TestConsensusInvariants:
             "One or more sources matched the address but returned inconclusive FTTH availability."
         ]
 
+    def test_r5a8_unexpected_live_planned_handled_explicitly(self) -> None:
+        """R5A-8: unexpected live ftth_status=='planned' must not say live check not available."""
+        live_planned = CivicSourceResult(
+            source="aruba_live",
+            source_kind="live_commercial",
+            status="ok",
+            ftth_status="planned",
+            best_technology="FTTC",
+            planned_operator="Open Fiber",
+            max_download_mbps=200.0,
+            max_upload_mbps=20.0,
+        )
+        verdict = compute_consensus(live_planned, _make_grid("unknown"), _make_pnrr("unknown"))
+        assert verdict.real_sellable_ftth is False
+        assert verdict.ftth_available == "planned"
+        assert verdict.planned_operator == "Open Fiber"
+        assert verdict.best_technology == "FTTC"
+        assert verdict.wholesalers == []
+        assert all("not available" not in c.lower() for c in verdict.caveats)
+        assert any("planned" in c.lower() for c in verdict.caveats)
+
+    def test_r5a8_row3_grid_ok_unknown_emits_inconclusive_caveat(self) -> None:
+        """R5A-8: Row 3 with grid.status=='ok' & ftth_status=='unknown' notes inconclusive."""
+        live = _make_live("available")
+        grid = _make_grid("unknown", status="ok")
+        pnrr = _make_pnrr("unknown")
+
+        verdict = compute_consensus(live, grid, pnrr)
+        assert verdict.ftth_available == "yes"
+        assert verdict.confidence == "medium"
+        assert any("inconclusive" in c.lower() for c in verdict.caveats)
+        assert all("was unavailable" not in c.lower() for c in verdict.caveats)
+
+    def test_r5a8_row12_grid_unavailable_emits_discrepancy_caveat(self) -> None:
+        """R5A-8: Row 12 with grid_s=='unavailable' adds discrepancy caveat vs PNRR available."""
+        live = _make_live("unknown")
+        grid = _make_grid("unavailable", best_technology="FTTC")
+        pnrr = _make_pnrr("available", wholesalers=["Open Fiber"])
+
+        verdict = compute_consensus(live, grid, pnrr)
+        assert verdict.ftth_available == "yes"
+        assert verdict.real_sellable_ftth is None
+        assert any("discrepancy" in c.lower() and "non-ftth" in c.lower() for c in verdict.caveats)
+
+    def test_r5a10_canonicalizes_wholesaler_aliases_and_filters_placeholders(self) -> None:
+        """R5A-10: _canonical_wholesalers canonicalizes vendor aliases and drops placeholders."""
+        live = _make_live("available", wholesalers=["OpenFiber", "-", "N/A"])
+        grid = _make_grid(
+            "available",
+            wholesalers=["Open Fiber S.p.A.", "FIBERCOP", "Fastweb S.p.A.", "  "],
+        )
+        pnrr = _make_pnrr("available", wholesalers=["FiberCop S.p.A."])
+
+        verdict = compute_consensus(live, grid, pnrr)
+        assert verdict.wholesalers == ["Fastweb", "FiberCop", "Open Fiber"]
+
 
 class TestConsensusZeroVendorLiterals:
     def test_no_vendor_specific_string_literals_in_consensus_ast(self) -> None:

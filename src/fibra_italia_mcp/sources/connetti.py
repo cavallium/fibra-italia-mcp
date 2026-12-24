@@ -2,15 +2,13 @@
 
 from __future__ import annotations
 
-import asyncio
 import csv
-import hashlib
 import io
 import logging
 import re
-import time
 import unicodedata
 from collections import OrderedDict
+from dataclasses import dataclass
 from typing import Any
 
 import httpx
@@ -41,7 +39,7 @@ from fibra_italia_mcp.normalization import (
     split_multi_region_text,
     street_match_score,
 )
-from fibra_italia_mcp.sources import MAX_HTTP_BYTES, fetch_bytes_limited
+from fibra_italia_mcp.sources import MAX_HTTP_BYTES, ResponseTooLargeError, fetch_bytes_limited
 
 logger = logging.getLogger(__name__)
 
@@ -57,6 +55,11 @@ CONNETTI_PIANO_1G: str = "piano-italia-1-giga"
 _COMUNE_ROWS_CACHE_MAXSIZE: int = 32
 _MISSING_COMUNI_CACHE_MAXSIZE: int = 256
 _MISSING_COMUNI_TTL_SECONDS: float = 900.0
+_MAX_CSV_ADDRESS_LEN: int = 512
+_MAX_403_SNIPPET_BYTES: int = 4096
+_MISSING_CSV_CAVEAT: str = (
+    "Connetti per-comune CSV was not available despite municipal PNRR records."
+)
 
 _LOTTO_DIGITS_RE = re.compile(r"\d+")
 _ISTAT_REG_CODE_SPLIT_RE = re.compile(r"[,;/]+")
@@ -652,6 +655,71 @@ def _row_priority(row: dict[str, str]) -> int:
     return 0
 
 
+class _ConnettiHttpStatusError(httpx.HTTPStatusError):
+    """HTTPStatusError carrying a bounded 403 body snippet for S3 XML detection."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        request: httpx.Request,
+        response: httpx.Response,
+        body_snippet: str = "",
+    ) -> None:
+        super().__init__(message, request=request, response=response)
+        self.body_snippet = body_snippet
+
+
+async def _read_bounded_bytes(response: httpx.Response, max_bytes: int) -> bytes:
+    content_length = response.headers.get("content-length")
+    if content_length is not None:
+        try:
+            declared_size = int(content_length)
+        except ValueError:
+            declared_size = -1
+        if declared_size > max_bytes:
+            raise ResponseTooLargeError(
+                f"Response Content-Length {declared_size} exceeds limit of {max_bytes} bytes"
+            )
+
+    buf = bytearray()
+    async for chunk in response.aiter_bytes(chunk_size=65536):
+        if len(buf) + len(chunk) > max_bytes:
+            raise ResponseTooLargeError(f"Response body exceeded limit of {max_bytes} bytes")
+        buf.extend(chunk)
+    return bytes(buf)
+
+
+def _is_s3_missing_object_403(exc: httpx.HTTPStatusError) -> bool:
+    """Return True when HTTP 403 carries AWS S3 missing-object headers or XML error code."""
+    response = exc.response
+    if response.status_code != 403:
+        return False
+    headers = response.headers
+    if "amazons3" in headers.get("server", "").strip().lower():
+        return True
+    if headers.get("x-amz-request-id") or headers.get("x-amz-id-2"):
+        return True
+    if isinstance(exc, _ConnettiHttpStatusError):
+        body = exc.body_snippet
+    else:
+        try:
+            body = response.text
+        except (httpx.ResponseNotRead, UnicodeDecodeError):
+            return False
+    return "<Code>AccessDenied</Code>" in body or "<Code>NoSuchKey</Code>" in body
+
+
+@dataclass(frozen=True, slots=True)
+class _MunicipalityResolution:
+    stats: ConnettiMunicipalStats
+    procom_unpadded: str | None = None
+    region_mismatch: bool = False
+    is_historic_transfer: bool = False
+    historic_istat_regione: str = ""
+    historic_regione: str = ""
+
+
 class ConnettiClient:
     """Client for Connetti Italia PNRR Italia a 1 Giga CSV datasets."""
 
@@ -670,9 +738,9 @@ class ConnettiClient:
             ttl_seconds=CONNETTI_TTL_SECONDS,
             parser=lambda data: _parse_lotti_csv(data),
         )
-        self._comune_rows_cache: OrderedDict[
-            str, tuple[float, tuple[float, int] | None, bytes, list[dict[str, str]]]
-        ] = OrderedDict()
+        self._comune_loaders: OrderedDict[str, CachedDatasetLoader[list[dict[str, str]]]] = (
+            OrderedDict()
+        )
         self._missing_comuni_cache: TTLLRUCache[str, bool] = TTLLRUCache(
             maxsize=_MISSING_COMUNI_CACHE_MAXSIZE,
             ttl_seconds=_MISSING_COMUNI_TTL_SECONDS,
@@ -692,10 +760,27 @@ class ConnettiClient:
             max_bytes=MAX_HTTP_BYTES,
         )
 
-    async def _fetch_comune_civici_csv(self, url: str) -> tuple[bytes, list[dict[str, str]]]:
-        raw = await self._fetch_url(url)
-        rows = await asyncio.to_thread(_parse_comune_civici_csv, raw)
-        return raw, rows
+    async def _fetch_comune_bytes(self, url: str) -> bytes:
+        async with self._client.stream("GET", url) as response:
+            if response.status_code == 403:
+                snippet_buf = bytearray()
+                async for chunk in response.aiter_bytes(chunk_size=_MAX_403_SNIPPET_BYTES):
+                    remaining = _MAX_403_SNIPPET_BYTES - len(snippet_buf)
+                    snippet_buf.extend(chunk[:remaining])
+                    if len(snippet_buf) >= _MAX_403_SNIPPET_BYTES:
+                        break
+                snippet = snippet_buf.decode("utf-8", errors="ignore")
+                try:
+                    response.raise_for_status()
+                except httpx.HTTPStatusError as exc:
+                    raise _ConnettiHttpStatusError(
+                        str(exc),
+                        request=exc.request,
+                        response=exc.response,
+                        body_snippet=snippet,
+                    ) from None
+            response.raise_for_status()
+            return await _read_bounded_bytes(response, MAX_HTTP_BYTES)
 
     async def _ensure_comuni_loaded(self) -> list[str]:
         (by_procom, by_name_region), is_stale, stale_age = await self._comuni_loader.load(
@@ -793,6 +878,33 @@ class ConnettiClient:
             return None
         return str(record["comune"]), str(record["regione"])
 
+    def _lookup_historic_transfer(
+        self,
+        municipality: MunicipalityRef,
+        *,
+        is_stub: bool,
+        caveats: list[str],
+    ) -> dict[str, Any] | None:
+        historic_procom = _HISTORIC_CROSS_REGION_TRANSFERS.get(municipality.codice_istat)
+        if historic_procom is None:
+            return None
+        historic = self._by_procom.get(historic_procom)
+        if historic is None:
+            return None
+        if is_stub and _record_active_civici(historic) == 0 and int(historic["annullato"]) == 0:
+            return None
+        prefix = (
+            f"Mapped 0-civici stub {municipality.codice_istat} to historic active"
+            if is_stub
+            else f"Mapped {municipality.codice_istat} to historic"
+        )
+        caveats.append(
+            f"{prefix} Connetti procom2021 {historic['procom_padded']} "
+            f"({historic['regione'] or historic['istat_regione']}) following "
+            "historic administrative code transfer."
+        )
+        return historic
+
     def _lookup_comuni_record(
         self,
         municipality: MunicipalityRef,
@@ -805,20 +917,16 @@ class ConnettiClient:
                 and int(record["annullato"]) == 0
                 and not _has_region_mismatch(record, municipality)
             ):
-                historic_procom = _HISTORIC_CROSS_REGION_TRANSFERS.get(municipality.codice_istat)
-                if historic_procom is not None:
-                    historic = self._by_procom.get(historic_procom)
-                    if historic is not None and (
-                        _record_active_civici(historic) > 0 or int(historic["annullato"]) > 0
-                    ):
-                        caveats.append(
-                            f"Mapped 0-civici stub {municipality.codice_istat} to historic active "
-                            f"Connetti procom2021 {historic['procom_padded']} "
-                            f"({historic['regione'] or historic['istat_regione']}) following "
-                            "historic administrative code transfer."
-                        )
-                        return historic, True
+                historic = self._lookup_historic_transfer(
+                    municipality, is_stub=True, caveats=caveats
+                )
+                if historic is not None:
+                    return historic, True
             return record, False
+
+        historic = self._lookup_historic_transfer(municipality, is_stub=False, caveats=caveats)
+        if historic is not None:
+            return historic, True
 
         # Fallback by normalized (comune, canonical_region) for 2026 Sardegna reform codes
         canon_reg = canonicalize_region_name(municipality.regione)
@@ -843,20 +951,18 @@ class ConnettiClient:
     async def _resolve_municipality_stats(
         self,
         municipality: MunicipalityRef,
-    ) -> tuple[ConnettiMunicipalStats, str | None, bool]:
-        """Return (stats, resolved unpadded procom2021, region_mismatch)."""
+    ) -> _MunicipalityResolution:
+        """Return municipal stats alongside procom2021 and historic/mismatch metadata."""
         caveats: list[str] = []
         try:
             caveats.extend(await self._ensure_comuni_loaded())
         except Exception as exc:
             logger.warning("Connetti comuni.csv fetch failed (%s)", type(exc).__name__)
-            return (
-                ConnettiMunicipalStats(
+            return _MunicipalityResolution(
+                stats=ConnettiMunicipalStats(
                     status="error",
                     error=f"{type(exc).__name__}: {exc}",
-                ),
-                None,
-                False,
+                )
             )
 
         try:
@@ -874,7 +980,9 @@ class ConnettiClient:
                 f"Municipality '{municipality.comune}' ({municipality.codice_istat}) not found "
                 "in Connetti 2021 dataset (may be a post-2021 merged municipality or outside PNRR)."
             )
-            return ConnettiMunicipalStats(status="not_found", caveats=caveats), None, False
+            return _MunicipalityResolution(
+                stats=ConnettiMunicipalStats(status="not_found", caveats=caveats)
+            )
 
         rec_istat_reg = str(record["istat_regione"])
         muni_istat_reg = municipality.codice_regione
@@ -891,13 +999,17 @@ class ConnettiClient:
                 "resolved lot/operator using ISTAT region."
             )
 
+        historic_istat_reg = (rec_istat_reg or muni_istat_reg) if is_historic_transfer else ""
+        historic_regione = (
+            (str(record["regione"]) or municipality.regione) if is_historic_transfer else ""
+        )
         if is_historic_transfer:
             lot_id, operator = self._resolve_lot_and_operator(
                 lot_id=record["lotto"],
-                istat_regione=rec_istat_reg or muni_istat_reg,
-                regione=str(record["regione"]) or municipality.regione,
-                provincia=municipality.provincia,
-                sigla_provincia=municipality.sigla_provincia,
+                istat_regione=historic_istat_reg,
+                regione=historic_regione,
+                provincia="",
+                sigla_provincia="",
             )
         else:
             lot_id, operator = self._resolve_lot_and_operator(
@@ -934,15 +1046,38 @@ class ConnettiClient:
                 "da_bando": record["da_bando"],
             },
         )
-        return stats, str(record["procom_unpadded"]), region_mismatch
+        return _MunicipalityResolution(
+            stats=stats,
+            procom_unpadded=str(record["procom_unpadded"]),
+            region_mismatch=region_mismatch,
+            is_historic_transfer=is_historic_transfer,
+            historic_istat_regione=historic_istat_reg,
+            historic_regione=historic_regione,
+        )
 
     async def get_municipality_stats(
         self,
         municipality: MunicipalityRef,
     ) -> tuple[ConnettiMunicipalStats, str | None]:
         """Return municipal PNRR 1G stats and resolved unpadded procom2021 (or None)."""
-        stats, procom_unpadded, _ = await self._resolve_municipality_stats(municipality)
-        return stats, procom_unpadded
+        res = await self._resolve_municipality_stats(municipality)
+        return res.stats, res.procom_unpadded
+
+    def _get_comune_loader(self, cache_key: str) -> CachedDatasetLoader[list[dict[str, str]]]:
+        loader = self._comune_loaders.get(cache_key)
+        if loader is not None:
+            self._comune_loaders.move_to_end(cache_key)
+            return loader
+        loader = CachedDatasetLoader(
+            cache=self._cache,
+            key=cache_key,
+            ttl_seconds=CONNETTI_TTL_SECONDS,
+            parser=lambda data: _parse_comune_civici_csv(data),
+        )
+        self._comune_loaders[cache_key] = loader
+        while len(self._comune_loaders) > _COMUNE_ROWS_CACHE_MAXSIZE:
+            self._comune_loaders.popitem(last=False)
+        return loader
 
     async def _load_comune_civici_rows(
         self,
@@ -951,53 +1086,8 @@ class ConnettiClient:
         """Load and cache parsed Piano Italia 1G rows for a single municipality."""
         cache_key = f"connetti_comune_{procom_unpadded}.csv"
         url = CONNETTI_COMUNE_CIVICI_URL.format(procom=procom_unpadded)
-
-        cached_entry = self._comune_rows_cache.get(cache_key)
-        if cached_entry is not None and time.monotonic() < cached_entry[0]:
-            current_stat = await asyncio.to_thread(self._cache.get_mtime_and_size, cache_key)
-            if current_stat == cached_entry[1]:
-                self._comune_rows_cache.move_to_end(cache_key)
-                return cached_entry[3], False, 0.0
-
-        fetched: list[tuple[bytes, list[dict[str, str]]]] = []
-
-        async def _fetch_and_capture() -> bytes:
-            raw_data, parsed_rows = await self._fetch_comune_civici_csv(url)
-            fetched.append((raw_data, parsed_rows))
-            return raw_data
-
-        raw_csv, is_stale, stale_age = await self._cache.get_or_fetch(
-            cache_key,
-            CONNETTI_TTL_SECONDS,
-            _fetch_and_capture,
-        )
-        digest = hashlib.sha256(raw_csv).digest()
-
-        if cached_entry is not None and cached_entry[2] == digest:
-            rows = cached_entry[3]
-        elif fetched and fetched[0][0] is raw_csv:
-            rows = fetched[0][1]
-        else:
-            rows = await asyncio.to_thread(_parse_comune_civici_csv, raw_csv)
-
-        stat: tuple[float, int] | None
-        if not is_stale:
-            stat = await asyncio.to_thread(self._cache.get_mtime_and_size, cache_key)
-            if stat is not None:
-                remaining = max(0.0, CONNETTI_TTL_SECONDS - max(0.0, time.time() - stat[0]))
-                expires_at = time.monotonic() + remaining
-            else:
-                expires_at = time.monotonic() + CONNETTI_TTL_SECONDS
-        else:
-            stat = None
-            expires_at = 0.0
-
-        self._comune_rows_cache[cache_key] = (expires_at, stat, digest, rows)
-        self._comune_rows_cache.move_to_end(cache_key)
-        while len(self._comune_rows_cache) > _COMUNE_ROWS_CACHE_MAXSIZE:
-            self._comune_rows_cache.popitem(last=False)
-
-        return rows, is_stale, stale_age
+        loader = self._get_comune_loader(cache_key)
+        return await loader.load(lambda: self._fetch_comune_bytes(url))
 
     @staticmethod
     def _find_best_civic_row(
@@ -1012,9 +1102,12 @@ class ConnettiClient:
 
         for norm_row in rows:
             raw_addr = norm_row.get("indirizzo", "")
-            if not raw_addr:
+            if raw_addr:
+                if len(raw_addr) > _MAX_CSV_ADDRESS_LEN:
+                    continue
+            else:
                 raw_full = norm_row.get("indirizzofull", "")
-                if not raw_full:
+                if not raw_full or len(raw_full) > _MAX_CSV_ADDRESS_LEN:
                     continue
                 raw_addr = _strip_trailing_locality(
                     raw_full,
@@ -1023,7 +1116,7 @@ class ConnettiClient:
                     row_comune=norm_row.get("comune", ""),
                     row_provincia=norm_row.get("provincia", ""),
                 )
-            if not raw_addr:
+            if not raw_addr or len(raw_addr) > _MAX_CSV_ADDRESS_LEN:
                 continue
 
             parsed = parse_address_and_civico(raw_addr)
@@ -1049,19 +1142,34 @@ class ConnettiClient:
         caveats: list[str],
         *,
         region_mismatch: bool = False,
+        is_historic_transfer: bool = False,
+        historic_istat_regione: str = "",
+        historic_regione: str = "",
     ) -> CivicSourceResult:
         row_lot = (
             stats.lot_id
             if region_mismatch
             else (_normalize_lot_id(best_match.get("lotto")) or stats.lot_id)
         )
-        _, operator = self._resolve_lot_and_operator(
-            lot_id=row_lot,
-            istat_regione=municipality.codice_regione,
-            regione=municipality.regione,
-            provincia=municipality.provincia,
-            sigla_provincia=municipality.sigla_provincia,
+        resolved_istat_reg = (
+            (historic_istat_regione or municipality.codice_regione)
+            if is_historic_transfer
+            else municipality.codice_regione
         )
+        resolved_regione = (
+            (historic_regione or municipality.regione)
+            if is_historic_transfer
+            else municipality.regione
+        )
+        resolved_lot, operator = self._resolve_lot_and_operator(
+            lot_id=row_lot,
+            istat_regione=resolved_istat_reg,
+            regione=resolved_regione,
+            provincia="" if is_historic_transfer else municipality.provincia,
+            sigla_provincia="" if is_historic_transfer else municipality.sigla_provincia,
+        )
+        if row_lot is None:
+            row_lot = resolved_lot
         if operator is None:
             operator = stats.assigned_operator
 
@@ -1134,6 +1242,20 @@ class ConnettiClient:
             },
         )
 
+    @staticmethod
+    def _not_found_missing_csv(
+        stats: ConnettiMunicipalStats,
+        caveats: list[str],
+    ) -> CivicSourceResult:
+        if (stats.civici_total or 0) > 0:
+            caveats.append(_MISSING_CSV_CAVEAT)
+        return CivicSourceResult(
+            source="connetti_pnrr_1g",
+            source_kind="pnrr_plan",
+            status="not_found",
+            caveats=caveats,
+        )
+
     async def check_address(
         self,
         municipality: MunicipalityRef,
@@ -1141,9 +1263,9 @@ class ConnettiClient:
         civic_key: CivicKey,
     ) -> CivicSourceResult:
         """Look up exact PNRR Italia a 1 Giga status for a street + CivicKey."""
-        stats, procom_unpadded, region_mismatch = await self._resolve_municipality_stats(
-            municipality
-        )
+        res = await self._resolve_municipality_stats(municipality)
+        stats = res.stats
+        procom_unpadded = res.procom_unpadded
         if stats.status == "error":
             return CivicSourceResult(
                 source="connetti_pnrr_1g",
@@ -1165,24 +1287,14 @@ class ConnettiClient:
 
         caveats = list(stats.caveats)
         if self._missing_comuni_cache.get(procom_unpadded):
-            return CivicSourceResult(
-                source="connetti_pnrr_1g",
-                source_kind="pnrr_plan",
-                status="not_found",
-                caveats=caveats,
-            )
+            return self._not_found_missing_csv(stats, caveats)
 
         try:
             rows, is_stale, stale_age = await self._load_comune_civici_rows(procom_unpadded)
         except httpx.HTTPStatusError as exc:
-            if exc.response.status_code in {403, 404}:
+            if exc.response.status_code == 404 or _is_s3_missing_object_403(exc):
                 self._missing_comuni_cache.set(procom_unpadded, True)
-                return CivicSourceResult(
-                    source="connetti_pnrr_1g",
-                    source_kind="pnrr_plan",
-                    status="not_found",
-                    caveats=caveats,
-                )
+                return self._not_found_missing_csv(stats, caveats)
             logger.warning("Connetti per-comune fetch failed (%s)", type(exc).__name__)
             return CivicSourceResult(
                 source="connetti_pnrr_1g",
@@ -1218,7 +1330,10 @@ class ConnettiClient:
             stats,
             municipality,
             caveats,
-            region_mismatch=region_mismatch,
+            region_mismatch=res.region_mismatch,
+            is_historic_transfer=res.is_historic_transfer,
+            historic_istat_regione=res.historic_istat_regione,
+            historic_regione=res.historic_regione,
         )
 
 

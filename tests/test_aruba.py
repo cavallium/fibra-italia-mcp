@@ -2088,3 +2088,182 @@ class TestArubaRound4Regressions:
             "Aruba confirmed availability but returned no catalog details "
             "(missing AddressData or PlanConfigurations)."
         ) in result.caveats
+
+
+class TestArubaRound5Regressions:
+    @respx.mock
+    @pytest.mark.parametrize("bad_fs_tech", ["   ", "\t\n", "", False, 123, ["FTTH"]])
+    async def test_r5b11_whitespace_or_non_str_fiber_service_tech_falls_back_to_availability(
+        self,
+        bad_fs_tech: Any,
+    ) -> None:
+        """R5B-11: whitespace/non-str FiberService.TechnologyCode falls back to availability."""
+        _mock_5step_aruba(
+            respx,
+            cities=[{"CityCode": "15146", "CityName": "MILANO", "CityNameDisplay": "MILANO (MI)"}],
+            addresses=[
+                {"AddressCode": "ADDR_1", "AddressName": "VIA TORINO", "Descriptor": "SD_1"}
+            ],
+            house_numbers=[
+                {
+                    "HouseNumberCode": "380100004404475",
+                    "HouseNumberName": "2",
+                    "IsExactMatch": True,
+                    "IsRealAddress": True,
+                    "Descriptor": "ND_2",
+                }
+            ],
+            availability={
+                "IsAvailable": True,
+                "TechnologyCode": "  ftth  ",
+                "AddressData": "ENC_VALID",
+                "IsOnPianetaFibra": False,
+            },
+            catalog={
+                "PlanConfigurations": [
+                    {
+                        "FiberService": {
+                            "ProviderCode": "OF",
+                            "TechnologyCode": bad_fs_tech,
+                            "SpeedSpecification": {
+                                "MaxStandardDownload": 2500,
+                                "MaxStandardUpload": 1000,
+                            },
+                        },
+                        "AvailableAddons": [],
+                    }
+                ]
+            },
+        )
+
+        client = ArubaClient()
+        result = await client.check_address(MILANO, "Via Torino", "2")
+        assert result.status == "ok"
+        assert result.ftth_status == "available"
+        assert result.best_technology == "FTTH"
+        assert result.wholesalers == ["Open Fiber"]
+
+    def test_r5b11_select_address_and_house_reject_whitespace_code_and_descriptor(self) -> None:
+        """R5B-11: whitespace-only or non-scalar AddressCode/Descriptor candidates are skipped."""
+        from fibra_italia_mcp.sources.aruba import _select_address, _select_house_number
+
+        valid_addr = {
+            "AddressCode": "ADDR_OK",
+            "AddressName": "VIA TORINO",
+            "Descriptor": "SD_OK",
+        }
+        selected_addr = _select_address(
+            [
+                {
+                    "AddressCode": "   ",
+                    "AddressName": "VIA TORINO",
+                    "Descriptor": "SD_BLANK_CODE",
+                },
+                {
+                    "AddressCode": "ADDR_BLANK_DESC",
+                    "AddressName": "VIA TORINO",
+                    "Descriptor": "   ",
+                },
+                {
+                    "AddressCode": False,
+                    "AddressName": "VIA TORINO",
+                    "Descriptor": "SD_BOOL_CODE",
+                },
+                {
+                    "AddressCode": "ADDR_BOOL_DESC",
+                    "AddressName": "VIA TORINO",
+                    "Descriptor": True,
+                },
+                valid_addr,
+            ],
+            "Via Torino",
+        )
+        assert selected_addr == valid_addr
+
+        valid_house = {
+            "HouseNumberCode": "EGON_2",
+            "HouseNumberName": "2",
+            "IsRealAddress": True,
+            "IsExactMatch": True,
+            "Descriptor": "ND_OK",
+        }
+        selected_house = _select_house_number(
+            [
+                {
+                    "HouseNumberCode": "EGON_BLANK",
+                    "HouseNumberName": "2",
+                    "IsRealAddress": True,
+                    "IsExactMatch": True,
+                    "Descriptor": "   ",
+                },
+                {
+                    "HouseNumberCode": "EGON_BOOL",
+                    "HouseNumberName": "2",
+                    "IsRealAddress": True,
+                    "IsExactMatch": True,
+                    "Descriptor": True,
+                },
+                valid_house,
+            ],
+            CivicKey(base_number="2"),
+        )
+        assert selected_house == valid_house
+
+    @respx.mock
+    @pytest.mark.parametrize(
+        ("raw_code", "expected_egon"),
+        [
+            (False, None),
+            (True, None),
+            ("   ", None),
+            ("", None),
+            (["380100004404475"], None),
+            ({"id": "380100004404475"}, None),
+            (123.45, None),
+            (380100004404475, "380100004404475"),
+            (" 380100004404475 ", "380100004404475"),
+        ],
+    )
+    async def test_r5b11_egon_id_restricts_to_non_bool_str_or_int(
+        self,
+        raw_code: Any,
+        expected_egon: str | None,
+    ) -> None:
+        """R5B-11: egon_id accepts only non-bool (str, int) and never stringifies False/True."""
+        _mock_5step_aruba(
+            respx,
+            cities=[{"CityCode": "15146", "CityName": "MILANO", "CityNameDisplay": "MILANO (MI)"}],
+            addresses=[
+                {"AddressCode": "ADDR_1", "AddressName": "VIA TORINO", "Descriptor": "SD_1"}
+            ],
+            house_numbers=[
+                {
+                    "HouseNumberCode": raw_code,
+                    "HouseNumberName": "2",
+                    "IsExactMatch": True,
+                    "IsRealAddress": True,
+                    "Descriptor": "ND_2",
+                }
+            ],
+            availability={
+                "IsAvailable": False,
+                "TechnologyCode": None,
+                "IsOnPianetaFibra": False,
+            },
+            catalog=None,
+        )
+
+        client = ArubaClient()
+        result = await client.check_address(MILANO, "Via Torino", "2")
+        assert result.status == "ok"
+        assert result.egon_id == expected_egon
+
+    def test_r5c2_r5c3_exports_and_parsed_plan_cleanliness(self) -> None:
+        """R5C-2 & R5C-3: export ArubaCacheKey/ClientFactory and drop unused _ParsedPlan.plan."""
+        import dataclasses
+
+        import fibra_italia_mcp.sources.aruba as aruba_mod
+
+        assert "ArubaCacheKey" in aruba_mod.__all__
+        assert "ClientFactory" in aruba_mod.__all__
+        assert "plan" not in {f.name for f in dataclasses.fields(aruba_mod._ParsedPlan)}

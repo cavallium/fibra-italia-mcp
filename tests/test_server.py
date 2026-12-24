@@ -1420,3 +1420,197 @@ class TestServerRound4Regressions:
             }
         finally:
             await service.aclose()
+
+
+class TestServerRound5Regressions:
+    def test_r5a11_register_tool_propagates_typeerror_from_decorator_binding(self) -> None:
+        """R5A-11: narrow try/except TypeError to mcp.tool(annotations=...) only."""
+        import fibra_italia_mcp.server as server_mod
+
+        class _BindingErrorMcp:
+            def __init__(self) -> None:
+                self.tool_calls: list[dict[str, Any]] = []
+
+            def tool(self, *_args: Any, **kwargs: Any) -> Any:
+                self.tool_calls.append(dict(kwargs))
+
+                def _decorator(_fn: Any) -> Any:
+                    raise TypeError("unexpected binding error inside decorator(fn)")
+
+                return _decorator
+
+        mcp = _BindingErrorMcp()
+
+        def _sample_tool() -> str:
+            return "ok"
+
+        with pytest.raises(TypeError, match="unexpected binding error"):
+            server_mod._register_tool(
+                mcp,
+                _sample_tool,
+                annotations=server_mod._READ_ONLY_TOOL_ANNOTATIONS or object(),
+            )
+        # Must NOT retry mcp.tool() without annotations when decorator(fn) raised TypeError
+        assert len(mcp.tool_calls) == 1
+        assert "annotations" in mcp.tool_calls[0]
+
+    async def test_r5d9_validate_address_input_handles_parse_value_error(
+        self,
+        tmp_path: Any,
+    ) -> None:
+        """R5D-9: server.py:240-241 returns invalid_input when civico raises ValueError."""
+        service, mocks = _make_fake_service(tmp_path)
+        try:
+            resp = await service.check_address_fiber(
+                comune="Milano",
+                indirizzo="Via Torino",
+                civico="ABC",
+            )
+            assert resp.status == "invalid_input"
+            assert resp.verdict is None
+            assert any("invalid civic number" in c.lower() for c in resp.caveats)
+            mocks["istat"].resolve_municipality.assert_not_called()
+            mocks["aruba"].check_address.assert_not_called()
+            mocks["agcom"].check_address.assert_not_called()
+            mocks["connetti"].check_address.assert_not_called()
+        finally:
+            await service.aclose()
+
+    async def test_r5d9_check_address_fiber_records_unit_info_and_caveat(
+        self,
+        tmp_path: Any,
+        milano_ref: MunicipalityRef,
+    ) -> None:
+        """R5D-9: server.py:583-584,618-621 records parsed.unit_info in query and caveats."""
+        service, mocks = _make_fake_service(tmp_path)
+        try:
+            mocks["istat"].resolve_municipality.return_value = (milano_ref, [], [])
+            mocks["aruba"].check_address.return_value = CivicSourceResult(
+                source="aruba_live",
+                source_kind="live_commercial",
+                status="ok",
+                ftth_status="available",
+                best_technology="FTTH",
+                wholesalers=["Open Fiber"],
+                max_download_mbps=2500.0,
+            )
+            mocks["agcom"].check_address.return_value = CivicSourceResult(
+                source="agcom_visura_20m",
+                source_kind="institutional_grid_20m",
+                status="ok",
+                ftth_status="available",
+                best_technology="FTTH",
+                wholesalers=["Open Fiber"],
+            )
+            mocks["connetti"].check_address.return_value = CivicSourceResult(
+                source="connetti_pnrr_1g",
+                source_kind="pnrr_plan",
+                status="not_found",
+            )
+
+            resp = await service.check_address_fiber(
+                comune="Milano",
+                indirizzo="Via Torino",
+                civico="2 int. 3",
+            )
+            assert resp.status == "ok"
+            assert resp.query["parsed_street"] == "Via Torino"
+            assert resp.query["parsed_civico"] == "2"
+            assert resp.query["unit_info"] == "int. 3"
+            assert any(
+                "int. 3" in c and "stripped for civic matching" in c.lower() for c in resp.caveats
+            )
+        finally:
+            await service.aclose()
+
+    @pytest.mark.parametrize(
+        ("historic_input", "expected_padded", "target_code", "expected_name"),
+        [
+            ("041033", "041033", "099030", "Montecopiolo"),
+            ("41033", "041033", "099030", "Montecopiolo"),
+            ("041060", "041060", "099031", "Sassofeltrio"),
+        ],
+    )
+    async def test_r5d9_historic_cross_region_codes_resolve_directly_with_caveat(
+        self,
+        tmp_path: Any,
+        historic_input: str,
+        expected_padded: str,
+        target_code: str,
+        expected_name: str,
+    ) -> None:
+        """R5D-9: Legge 84/2021 historic ISTAT codes resolve to current Rimini municipalities."""
+        service, mocks = _make_fake_service(tmp_path)
+        target_ref = MunicipalityRef(
+            codice_istat=target_code,
+            pro_com_unpadded=target_code.lstrip("0"),
+            comune=expected_name,
+            provincia="Rimini",
+            sigla_provincia="RN",
+            regione="Emilia-Romagna",
+            codice_regione="08",
+            codice_catastale="F478" if expected_name == "Montecopiolo" else "I460",
+        )
+        try:
+
+            async def _resolve_side_effect(
+                code: str, _provincia: str | None = None
+            ) -> tuple[MunicipalityRef | None, list[DisambiguationCandidate], list[str]]:
+                if code == target_code:
+                    return (target_ref, [], [])
+                return (None, [], [])
+
+            mocks["istat"].resolve_municipality.side_effect = _resolve_side_effect
+            mocks["agcom"].get_municipality_stats.return_value = AgcomMunicipalStats(
+                status="ok",
+                ftth_coverage_desi_pct=65.0,
+            )
+            mocks["connetti"].get_municipality_stats.return_value = (
+                ConnettiMunicipalStats(
+                    status="ok",
+                    procom_2021=expected_padded,
+                    assigned_operator="Open Fiber",
+                    civici_total=250,
+                    civici_connessi=200,
+                ),
+                expected_padded.lstrip("0"),
+            )
+            mocks["bul"].get_municipality_stats.return_value = BulMunicipalStats(
+                status="ok",
+                fiber_status="terminato",
+            )
+
+            resp = await service.get_municipality_coverage(historic_input)
+            assert resp.status == "ok"
+            assert resp.municipality is not None
+            assert resp.municipality.codice_istat == target_code
+            assert resp.municipality.comune == expected_name
+            assert any(
+                expected_padded in c and target_code in c and expected_name in c
+                for c in resp.caveats
+            )
+            mocks["connetti"].resolve_historic_code.assert_not_awaited()
+        finally:
+            await service.aclose()
+
+    async def test_r5d9_historic_cross_region_code_lookup_error_degrades_to_not_found(
+        self,
+        tmp_path: Any,
+    ) -> None:
+        """R5D-9: exception during historic cross-region target resolution degrades cleanly."""
+        service, mocks = _make_fake_service(tmp_path)
+        try:
+
+            async def _resolve_side_effect(
+                code: str, _provincia: str | None = None
+            ) -> tuple[MunicipalityRef | None, list[DisambiguationCandidate], list[str]]:
+                if code == "099030":
+                    raise RuntimeError("ISTAT lookup failed")
+                return (None, [], [])
+
+            mocks["istat"].resolve_municipality.side_effect = _resolve_side_effect
+            resp = await service.get_municipality_coverage("041033")
+            assert resp.status == "not_found"
+            assert resp.municipality is None
+        finally:
+            await service.aclose()

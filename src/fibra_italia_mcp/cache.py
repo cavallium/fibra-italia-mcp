@@ -26,9 +26,25 @@ logger = logging.getLogger(__name__)
 
 _VALID_KEY_RE = re.compile(r"^[a-zA-Z0-9_.-]+$")
 
+FileIdentity = tuple[int, int, int, int]
+
 K = TypeVar("K")
 V = TypeVar("V")
 T = TypeVar("T")
+
+
+def _stat_to_identity(stat_result: os.stat_result) -> FileIdentity:
+    return (
+        stat_result.st_mtime_ns,
+        stat_result.st_size,
+        stat_result.st_ino,
+        stat_result.st_dev,
+    )
+
+
+def _validate_disk_ttl(ttl_seconds: float) -> None:
+    if not math.isfinite(ttl_seconds):
+        raise ValueError("ttl_seconds must be finite")
 
 
 def resolve_default_cache_dir() -> Path:
@@ -62,7 +78,7 @@ def _clone_value(value: V) -> V:
 
 @dataclass
 class _InflightEntry:
-    task: asyncio.Task[tuple[bytes, bool, float]]
+    task: asyncio.Task[tuple[bytes, bool, float, FileIdentity | None]]
     waiters: int = 0
 
 
@@ -121,9 +137,19 @@ class DiskCache:
             raise ValueError(f"Refusing to follow symlink cache key: {key!r}")
         return leaf
 
-    def get(self, key: str, ttl_seconds: float) -> tuple[bytes, bool, float] | None:
-        """Read cached bytes atomically from a single open descriptor without following symlinks."""
+    def _open_regular_read(
+        self,
+        key: str,
+        ttl_seconds: float,
+        *,
+        only_if_fresh: bool,
+    ) -> tuple[bytes, bool, float, FileIdentity] | None:
+        """Open key without following symlinks, fstat once, and read bytes if needed."""
         self._validate_key_name(key)
+        _validate_disk_ttl(ttl_seconds)
+        if only_if_fresh and ttl_seconds <= 0:
+            return None
+
         try:
             path = self._resolve_key_path(key, reject_symlink=False)
             nofollow = getattr(os, "O_NOFOLLOW", 0)
@@ -141,17 +167,15 @@ class DiskCache:
                 raise
             with file_obj as f:
                 stat_result = os.fstat(f.fileno())
-                if not stat.S_ISREG(stat_result.st_mode):
+                if not stat.S_ISREG(stat_result.st_mode) or stat_result.st_size == 0:
                     logger.warning(
-                        "Cache key %s is not a regular file; treating as cache miss",
+                        "Cache key %s is empty or not a regular file; treating as cache miss",
                         key,
                     )
                     return None
-                if stat_result.st_size == 0:
-                    logger.warning(
-                        "Cache key %s is empty (0 bytes); treating as cache miss",
-                        key,
-                    )
+                age = max(0.0, time.time() - stat_result.st_mtime)
+                is_stale = ttl_seconds <= 0 or age >= ttl_seconds
+                if only_if_fresh and is_stale:
                     return None
                 data = f.read()
         except FileNotFoundError:
@@ -171,12 +195,24 @@ class DiskCache:
             )
             return None
 
-        age = max(0.0, time.time() - stat_result.st_mtime)
-        is_stale = age > ttl_seconds
-        return data, is_stale, age
+        return data, is_stale, age, _stat_to_identity(stat_result)
 
-    def get_mtime_and_size(self, key: str) -> tuple[float, int] | None:
-        """Return (st_mtime, st_size) for a cached key without reading its contents."""
+    def get_with_identity(
+        self,
+        key: str,
+        ttl_seconds: float,
+    ) -> tuple[bytes, bool, float, FileIdentity] | None:
+        """Read cached bytes + atomic fstat FileIdentity from a single open descriptor."""
+        return self._open_regular_read(key, ttl_seconds, only_if_fresh=False)
+
+    def get(self, key: str, ttl_seconds: float) -> tuple[bytes, bool, float] | None:
+        """Read cached bytes atomically from a single open descriptor without following symlinks."""
+        result = self.get_with_identity(key, ttl_seconds)
+        if result is None:
+            return None
+        return result[0], result[1], result[2]
+
+    def _lstat_regular(self, key: str) -> os.stat_result | None:
         self._validate_key_name(key)
         try:
             path = self._resolve_key_path(key, reject_symlink=False)
@@ -192,10 +228,35 @@ class DiskCache:
             return None
         if not stat.S_ISREG(stat_result.st_mode) or stat_result.st_size == 0:
             return None
+        return stat_result
+
+    def get_file_identity(self, key: str) -> FileIdentity | None:
+        """Return (st_mtime_ns, st_size, st_ino, st_dev) without reading file contents."""
+        stat_result = self._lstat_regular(key)
+        return _stat_to_identity(stat_result) if stat_result is not None else None
+
+    def get_mtime_and_size(self, key: str) -> tuple[float, int] | None:
+        """Return (st_mtime, st_size) for a cached key without reading its contents."""
+        stat_result = self._lstat_regular(key)
+        if stat_result is None:
+            return None
         return stat_result.st_mtime, stat_result.st_size
 
-    def put(self, key: str, data: bytes) -> Path:
-        """Atomically write bytes to cache using a unique temp file and os.replace."""
+    def _unlink_if_identity(self, key: str, expected_identity: FileIdentity | None) -> None:
+        """Unlink a corrupt cached file if its identity still matches expected_identity."""
+        self._validate_key_name(key)
+        try:
+            path = self._resolve_key_path(key, reject_symlink=False)
+            if expected_identity is not None:
+                stat_result = os.lstat(path)
+                if _stat_to_identity(stat_result) != expected_identity:
+                    return
+            os.unlink(path)
+        except OSError:
+            return
+
+    def _put_atomic(self, key: str, data: bytes) -> tuple[Path, FileIdentity]:
+        """Atomically write bytes and return (target_path, FileIdentity) from fstat."""
         self._validate_key_name(key)
         if not data:
             raise ValueError("Refusing to cache empty payload")
@@ -215,6 +276,7 @@ class DiskCache:
                 tmp_file.write(data)
                 tmp_file.flush()
                 os.fsync(tmp_file.fileno())
+                identity = _stat_to_identity(os.fstat(tmp_file.fileno()))
             if getattr(os, "geteuid", None) is not None:
                 os.chmod(tmp_path, 0o600)
             os.replace(tmp_path, target)
@@ -223,24 +285,38 @@ class DiskCache:
             if tmp_path is not None:
                 with contextlib.suppress(OSError):
                     tmp_path.unlink(missing_ok=True)
+        return target, identity
+
+    def put(self, key: str, data: bytes) -> Path:
+        """Atomically write bytes to cache using a unique temp file and os.replace."""
+        target, _ = self._put_atomic(key, data)
         return target
+
+    def _persist_with_identity(self, key: str, data: bytes) -> FileIdentity | None:
+        if type(self).put is DiskCache.put and "put" not in self.__dict__:
+            _, identity = self._put_atomic(key, data)
+            return identity
+        self.put(key, data)
+        return self.get_file_identity(key)
 
     async def _fetch_or_serve_stale(
         self,
         key: str,
         ttl_seconds: float,
         fetcher: Callable[[], Awaitable[bytes]],
-    ) -> tuple[bytes, bool, float]:
-        fresh_check = await asyncio.to_thread(self.get, key, ttl_seconds)
-        if fresh_check is not None and not fresh_check[1]:
-            return fresh_check[0], False, 0.0
+    ) -> tuple[bytes, bool, float, FileIdentity | None]:
+        fresh_check = await asyncio.to_thread(
+            self._open_regular_read, key, ttl_seconds, only_if_fresh=True
+        )
+        if fresh_check is not None:
+            return fresh_check[0], False, 0.0, fresh_check[3]
 
         try:
             fresh = await fetcher()
             if not fresh:
                 raise ValueError(f"Refusing to cache empty payload for key {key!r}")
         except Exception as exc:
-            stale = await asyncio.to_thread(self.get, key, ttl_seconds)
+            stale = await asyncio.to_thread(self.get_with_identity, key, ttl_seconds)
             if stale is not None:
                 logger.warning(
                     "Fetch failed for cache key %s (%s); serving stale data (age=%.1fs)",
@@ -248,43 +324,42 @@ class DiskCache:
                     type(exc).__name__,
                     stale[2],
                 )
-                return stale[0], True, stale[2]
+                return stale[0], True, stale[2], stale[3]
             raise
 
+        identity: FileIdentity | None = None
         try:
-            await asyncio.to_thread(self.put, key, fresh)
+            identity = await asyncio.to_thread(self._persist_with_identity, key, fresh)
         except OSError as exc:
             logger.warning(
                 "Failed to persist cache key %s to disk (%s); serving fresh data without caching",
                 key,
                 exc,
             )
-        return fresh, False, 0.0
+        return fresh, False, 0.0, identity
 
-    async def get_or_fetch(
+    async def _get_or_fetch_with_identity(
         self,
         key: str,
         ttl_seconds: float,
         fetcher: Callable[[], Awaitable[bytes]],
-    ) -> tuple[bytes, bool, float]:
-        """Return fresh cached bytes or coalesce a single fetch task with stale-if-error fallback.
-
-        Returns:
-            (data, is_stale, stale_age_seconds) where stale_age_seconds is 0.0 when fresh.
-        """
-        # Validate key immediately before any I/O or task allocation
+    ) -> tuple[bytes, bool, float, FileIdentity | None]:
+        """Single-flight get_or_fetch returning atomic FileIdentity alongside payload."""
         self._validate_key_name(key)
+        _validate_disk_ttl(ttl_seconds)
 
-        cached = await asyncio.to_thread(self.get, key, ttl_seconds)
-        if cached is not None and not cached[1]:
-            return cached[0], False, 0.0
+        cached = await asyncio.to_thread(
+            self._open_regular_read, key, ttl_seconds, only_if_fresh=True
+        )
+        if cached is not None:
+            return cached[0], False, 0.0, cached[3]
 
         inflight = self._get_loop_inflight()
         entry = inflight.get(key)
         if entry is None or entry.task.done():
             holder: list[_InflightEntry] = []
 
-            async def _run_fetch() -> tuple[bytes, bool, float]:
+            async def _run_fetch() -> tuple[bytes, bool, float, FileIdentity | None]:
                 try:
                     return await self._fetch_or_serve_stale(key, ttl_seconds, fetcher)
                 finally:
@@ -307,6 +382,22 @@ class DiskCache:
                     entry.task.cancel()
                 if inflight.get(key) is entry:
                     inflight.pop(key, None)
+
+    async def get_or_fetch(
+        self,
+        key: str,
+        ttl_seconds: float,
+        fetcher: Callable[[], Awaitable[bytes]],
+    ) -> tuple[bytes, bool, float]:
+        """Return fresh cached bytes or coalesce a single fetch task with stale-if-error fallback.
+
+        Returns:
+            (data, is_stale, stale_age_seconds) where stale_age_seconds is 0.0 when fresh.
+        """
+        data, is_stale, stale_age, _ = await self._get_or_fetch_with_identity(
+            key, ttl_seconds, fetcher
+        )
+        return data, is_stale, stale_age
 
 
 class TTLLRUCache(Generic[K, V]):
@@ -400,6 +491,15 @@ class _ParseInflightEntry(Generic[T]):
     waiters: int = 0
 
 
+@dataclass(frozen=True, slots=True)
+class _LoadedState(Generic[T]):
+    digest: bytes
+    value: T
+    identity: FileIdentity | None
+    expires_at: float
+    version: int
+
+
 class CachedDatasetLoader(Generic[T]):
     """Event-loop-safe disk-backed dataset loader with single-flight coalesced parsing."""
 
@@ -409,7 +509,6 @@ class CachedDatasetLoader(Generic[T]):
         key: str,
         ttl_seconds: float,
         parser: Callable[[bytes], T],
-        validator: Callable[[bytes], T] | None = None,
     ) -> None:
         DiskCache._validate_key_name(key)
         if not math.isfinite(ttl_seconds) or ttl_seconds < 0:
@@ -418,10 +517,8 @@ class CachedDatasetLoader(Generic[T]):
         self._key = key
         self._ttl_seconds = ttl_seconds
         self._parser = parser
-        self._validator = validator
-        self._loaded: tuple[bytes, T] | None = None
-        self._loaded_mtime_size: tuple[float, int] | None = None
-        self._expires_at: float = 0.0
+        self._state: _LoadedState[T] | None = None
+        self._version_seq: int = 0
         self._digest_cache: OrderedDict[bytes, T] = OrderedDict()
         self._inflight_parses: WeakKeyDictionary[
             asyncio.AbstractEventLoop, dict[bytes, _ParseInflightEntry[T]]
@@ -478,58 +575,117 @@ class CachedDatasetLoader(Generic[T]):
                 if loop_parses.get(digest) is entry:
                     loop_parses.pop(digest, None)
 
+    async def _resolve_parsed(self, raw_bytes: bytes, digest: bytes) -> T:
+        state = self._state
+        if state is not None and state.digest == digest:
+            return state.value
+        return await self._parse_coalesced(raw_bytes, digest)
+
+    async def _fetch_with_validation(
+        self,
+        fetcher: Callable[[], Awaitable[bytes]],
+    ) -> tuple[bytes, bool, float, FileIdentity | None, bool]:
+        fetched_fresh = False
+
+        async def _validated_fetcher() -> bytes:
+            nonlocal fetched_fresh
+            raw = await fetcher()
+            if not raw:
+                raise ValueError(f"Refusing to cache empty payload for key {self._key!r}")
+            parsed = await asyncio.to_thread(self._parser, raw)
+            digest = hashlib.sha256(raw).digest()
+            self._remember_parsed(digest, parsed)
+            fetched_fresh = True
+            return raw
+
+        raw_bytes, is_stale, stale_age, identity = await self._cache._get_or_fetch_with_identity(
+            self._key,
+            self._ttl_seconds,
+            _validated_fetcher,
+        )
+        return raw_bytes, is_stale, stale_age, identity, fetched_fresh
+
+    def _commit_state(
+        self,
+        *,
+        digest: bytes,
+        parsed: T,
+        is_stale: bool,
+        identity: FileIdentity | None,
+        version: int,
+    ) -> None:
+        if self._state is not None and version < self._state.version:
+            return
+        if not is_stale and identity is not None:
+            mtime_sec = identity[0] / 1_000_000_000.0
+            remaining = max(0.0, self._ttl_seconds - max(0.0, time.time() - mtime_sec))
+            self._state = _LoadedState(
+                digest=digest,
+                value=parsed,
+                identity=identity,
+                expires_at=time.monotonic() + remaining,
+                version=version,
+            )
+            return
+        self._state = _LoadedState(
+            digest=digest,
+            value=parsed,
+            identity=None,
+            expires_at=0.0,
+            version=version,
+        )
+
     async def load(
         self,
         fetcher: Callable[[], Awaitable[bytes]],
     ) -> tuple[T, bool, float]:
         """Return (parsed_dataset, is_stale, stale_age_seconds) with zero-read warm hits."""
-        loaded = self._loaded
-        if loaded is not None and time.monotonic() < self._expires_at:
-            current_stat = await asyncio.to_thread(self._cache.get_mtime_and_size, self._key)
-            if current_stat == self._loaded_mtime_size:
-                return loaded[1], False, 0.0
+        state = self._state
+        if state is not None and state.identity is not None and time.monotonic() < state.expires_at:
+            current_identity = await asyncio.to_thread(self._cache.get_file_identity, self._key)
+            if current_identity == state.identity:
+                return state.value, False, 0.0
 
-        validator_fn = self._validator or self._parser
-
-        async def _validated_fetcher() -> bytes:
-            raw = await fetcher()
-            if not raw:
-                raise ValueError(f"Refusing to cache empty payload for key {self._key!r}")
-            parsed = await asyncio.to_thread(validator_fn, raw)
-            digest = hashlib.sha256(raw).digest()
-            self._remember_parsed(digest, parsed)
-            return raw
-
-        raw_bytes, is_stale, stale_age = await self._cache.get_or_fetch(
-            self._key,
-            self._ttl_seconds,
-            _validated_fetcher,
+        raw_bytes, is_stale, stale_age, identity, fetched_fresh = await self._fetch_with_validation(
+            fetcher
         )
+        self._version_seq += 1
+        op_version = self._version_seq
         digest = hashlib.sha256(raw_bytes).digest()
-        if self._loaded is not None and self._loaded[0] == digest:
-            parsed = self._loaded[1]
-        else:
-            parsed = await self._parse_coalesced(raw_bytes, digest)
-            self._loaded = (digest, parsed)
 
-        if not is_stale:
-            stat_info = await asyncio.to_thread(self._cache.get_mtime_and_size, self._key)
-            self._loaded_mtime_size = stat_info
-            if stat_info is not None:
-                remaining = max(0.0, self._ttl_seconds - max(0.0, time.time() - stat_info[0]))
-                self._expires_at = time.monotonic() + remaining
-            else:
-                self._expires_at = time.monotonic() + self._ttl_seconds
-        else:
-            self._expires_at = 0.0
-            self._loaded_mtime_size = None
+        try:
+            parsed = await self._resolve_parsed(raw_bytes, digest)
+        except Exception as exc:
+            if is_stale or fetched_fresh:
+                raise
+            logger.warning(
+                "Cached dataset %s failed to parse (%s); invalidating corrupt file and retrying",
+                self._key,
+                exc,
+            )
+            await asyncio.to_thread(self._cache._unlink_if_identity, self._key, identity)
+            if self._state is not None and self._state.identity == identity:
+                self._state = None
+            raw_bytes, is_stale, stale_age, identity, _ = await self._fetch_with_validation(fetcher)
+            self._version_seq += 1
+            op_version = self._version_seq
+            digest = hashlib.sha256(raw_bytes).digest()
+            parsed = await self._resolve_parsed(raw_bytes, digest)
 
+        self._commit_state(
+            digest=digest,
+            parsed=parsed,
+            is_stale=is_stale,
+            identity=identity,
+            version=op_version,
+        )
         return parsed, is_stale, stale_age
 
 
 __all__ = [
     "CachedDatasetLoader",
     "DiskCache",
+    "FileIdentity",
     "TTLLRUCache",
     "resolve_default_cache_dir",
 ]

@@ -214,46 +214,89 @@ def _unpack_agcom_csv_bundle(data: bytes) -> tuple[dict[str, Any] | None, bytes]
         parsed = json.loads(raw_meta.decode("utf-8"))
     except (UnicodeDecodeError, json.JSONDecodeError):
         logger.warning("Corrupt AGCOM CSV metadata header; stripping header to parse CSV body")
-        return None, body
+        return {}, body
     if isinstance(parsed, dict):
         return parsed, body
     logger.warning(
         "Non-dict AGCOM CSV metadata header (%s); stripping header to parse CSV body",
         type(parsed).__name__,
     )
-    return None, body
+    return {}, body
 
 
-_ABSENT_TECH_VALUES: frozenset[str] = frozenset({"0", "0.0", "no", "assente"})
+_DASH_SENTINELS: frozenset[str] = frozenset(
+    {"-", "--", "\u2014", "\u2013", "n/a", "na", "null", "none"}
+)
+_PLACE_SENTINELS: frozenset[str] = frozenset({"-", "--", "\u2014", "\u2013", "n/a", "na", "null"})
+_ABSENT_TECH_VALUES: frozenset[str] = frozenset({"0", "0.0", "no", "assente", "na", "false"})
 _WEB_MERCATOR_HALF_EXTENT: float = 20037508.34
 _WEB_MERCATOR_WKIDS: frozenset[int] = frozenset({3857, 102100, 102113, 900913})
 
 
-def _clean_dash(value: Any) -> str | None:
+def _scalar_to_clean_str(value: Any) -> str | None:
+    """Convert finite scalar (str, int, float) excluding bool/containers/NaN/inf to stripped str."""
     if value is None or isinstance(value, bool):
         return None
-    s = str(value).strip()
-    if not s or s.lower() in {"-", "--", "\u2014", "\u2013", "n/a", "null", "none"}:
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            return None
+        return str(value).strip()
+    if isinstance(value, (str, int)):
+        return str(value).strip()
+    return None
+
+
+def _clean_dash(value: Any) -> str | None:
+    s = _scalar_to_clean_str(value)
+    if not s or s.lower() in _DASH_SENTINELS:
         return None
     return s
 
 
 def _clean_place_name(value: Any) -> str | None:
     """Clean a geographic place name without discarding real names like 'None' (001168, TO)."""
-    if value is None or isinstance(value, bool):
-        return None
-    s = str(value).strip()
-    if not s or s in {"-", "--", "\u2014", "\u2013"}:
+    s = _scalar_to_clean_str(value)
+    if not s or s.lower() in _PLACE_SENTINELS:
         return None
     return s
 
 
+def _clean_subregion_name(value: Any) -> str | None:
+    """Clean a province/sigla name (preserving Napoli sigla 'NA' alongside 'None')."""
+    s = _scalar_to_clean_str(value)
+    if s == "NA":
+        return "NA"
+    return _clean_place_name(value)
+
+
 def _clean_tech_best(value: Any) -> str | None:
-    """Clean AGCOM ftth_best/fttc_best values, treating bool/0/0.0/no/assente as absent."""
+    """Clean AGCOM ftth_best/fttc_best values, treating bool/na/false/zero/assente as absent."""
     cleaned = _clean_dash(value)
     if cleaned is None or cleaned.lower() in _ABSENT_TECH_VALUES:
         return None
+    numeric = parse_italian_float(cleaned, allow_thousands_dot=True)
+    if numeric is not None and numeric == 0.0:
+        return None
     return cleaned
+
+
+def _clean_grid_id(value: Any) -> str | None:
+    cleaned = _clean_dash(value)
+    if cleaned is None or not _SAFE_GRID_ID_RE.fullmatch(cleaned):
+        return None
+    return cleaned
+
+
+def _first_clean(
+    cleaner: Callable[[Any], str | None],
+    *values: Any,
+) -> str | None:
+    """Return the first non-None cleaned value without short-circuiting on placeholders."""
+    for value in values:
+        cleaned = cleaner(value)
+        if cleaned is not None:
+            return cleaned
+    return None
 
 
 def _extract_wkid(sr: Any) -> int | None:
@@ -280,14 +323,6 @@ def _web_mercator_to_wgs84(x: float, y: float) -> tuple[float, float] | None:
     if not _is_valid_wgs84(lat, lon):
         return None
     return lat, lon
-
-
-def _parse_italian_pct(value: Any) -> float | None:
-    return parse_italian_float(value, allow_thousands_dot=True)
-
-
-def _parse_italian_int(value: Any) -> int | None:
-    return parse_italian_int(value)
 
 
 def _parse_optional_float(
@@ -487,6 +522,26 @@ def _is_municipality_segment(segment: str, municipality: MunicipalityRef) -> boo
     return bool(seg_variants & muni_variants)
 
 
+def _filter_stage2_segments(
+    text: str,
+    municipality: MunicipalityRef,
+    *,
+    fallback: str,
+) -> str:
+    parts = [p.strip() for p in text.split(",") if p.strip()]
+    kept: list[str] = []
+    for part in parts:
+        part_clean = _SIGLA_PARENS_RE.sub("", part).strip()
+        if not part_clean:
+            continue
+        if _is_municipality_segment(part, municipality):
+            continue
+        kept.append(part_clean)
+    while len(kept) >= 2 and _STANDALONE_CAP_RE.fullmatch(kept[-1]):
+        kept.pop()
+    return " ".join(kept) if kept else fallback
+
+
 def _extract_street_from_stage2(
     text: str,
     stage1_text: str,
@@ -502,18 +557,11 @@ def _extract_street_from_stage2(
     ):
         remainder = stripped[len(s1_clean) :].strip(" ,;-")
         if remainder:
-            return remainder
+            if "," not in remainder:
+                return remainder
+            return _filter_stage2_segments(remainder, municipality, fallback=remainder)
 
-    parts = [p.strip() for p in stripped.split(",") if p.strip()]
-    kept: list[str] = []
-    for part in parts:
-        part_clean = _SIGLA_PARENS_RE.sub("", part).strip()
-        if not part_clean:
-            continue
-        if _is_municipality_segment(part, municipality):
-            continue
-        kept.append(part_clean)
-    return " ".join(kept) if kept else stripped
+    return _filter_stage2_segments(stripped, municipality, fallback=stripped)
 
 
 def _select_stage2_street(
@@ -673,9 +721,22 @@ def _address_contains_municipality_segment(
     )
 
 
-def _first_attr_clean(attrs: dict[str, Any], keys: tuple[str, ...]) -> str | None:
+def _clean_address_str(value: Any) -> str | None:
+    raw = _clean_place_name(value)
+    if raw is None:
+        return None
+    stripped = _strip_html_suffix(raw)
+    return _clean_place_name(stripped)
+
+
+def _first_attr_clean(
+    attrs: dict[str, Any],
+    keys: tuple[str, ...],
+    *,
+    cleaner: Callable[[Any], str | None] = _clean_place_name,
+) -> str | None:
     for key in keys:
-        cleaned = _clean_place_name(attrs.get(key))
+        cleaned = cleaner(attrs.get(key))
         if cleaned is not None:
             return cleaned
     return None
@@ -715,14 +776,20 @@ def _candidate_matches_municipality(
         return False
 
     # Check province/sigla attribute if provided
-    subregion_clean = _first_attr_clean(attrs, ("Subregion", "Provincia", "PROVINCIA", "Sigla"))
+    subregion_clean = _first_attr_clean(
+        attrs,
+        ("Subregion", "Provincia", "PROVINCIA", "Sigla"),
+        cleaner=_clean_subregion_name,
+    )
     if subregion_clean is not None and not _subregion_matches_municipality(
         subregion_clean, municipality
     ):
         return False
 
     # Cross-check address string if present (strip ArcGIS '<br>...' HTML metadata suffix)
-    address_str = _strip_html_suffix(str(candidate.get("address") or attrs.get("Match_addr") or ""))
+    address_str = (
+        _first_clean(_clean_address_str, candidate.get("address"), attrs.get("Match_addr")) or ""
+    )
     if address_str:
         addr_sigla = _extract_sigla_from_text(address_str)
         if addr_sigla is not None and not _sigla_matches_municipality(
@@ -749,7 +816,9 @@ def _candidate_matches_street_and_civic(
     """Verify Stage 4 candidate has BOTH a matching street AND an exact civic number."""
     raw_attrs = candidate.get("attributes")
     attrs: dict[str, Any] = raw_attrs if isinstance(raw_attrs, dict) else {}
-    address_str = _strip_html_suffix(str(candidate.get("address") or attrs.get("Match_addr") or ""))
+    address_str = (
+        _first_clean(_clean_address_str, candidate.get("address"), attrs.get("Match_addr")) or ""
+    )
 
     cand_street = ""
     cand_civic: CivicKey | None = None
@@ -758,21 +827,29 @@ def _candidate_matches_street_and_civic(
         cand_street, cand_civic = _extract_street_and_civic_from_text(address_str, municipality)
 
     if not cand_street:
-        raw_st = (
-            attrs.get("StAddr")
-            or attrs.get("StName")
-            or attrs.get("StreetName")
-            or attrs.get("Street")
-            or attrs.get("Thoroughfare")
+        raw_st = _first_clean(
+            _clean_place_name,
+            attrs.get("StAddr"),
+            attrs.get("StName"),
+            attrs.get("StreetName"),
+            attrs.get("Street"),
+            attrs.get("Thoroughfare"),
         )
-        if raw_st is not None and str(raw_st).strip():
-            pre_type = attrs.get("StPreType") or attrs.get("DUG") or ""
+        if raw_st is not None:
+            pre_type = (
+                _first_clean(_clean_place_name, attrs.get("StPreType"), attrs.get("DUG")) or ""
+            )
             cand_street = f"{pre_type} {raw_st}".strip()
 
     if cand_civic is None:
-        raw_num = attrs.get("AddNum") or attrs.get("HouseNumber") or attrs.get("Civico")
-        if raw_num is not None and str(raw_num).strip():
-            cand_civic = _try_normalize_civico(str(raw_num).strip())
+        raw_num = _first_clean(
+            _clean_dash,
+            attrs.get("AddNum"),
+            attrs.get("HouseNumber"),
+            attrs.get("Civico"),
+        )
+        if raw_num is not None:
+            cand_civic = _try_normalize_civico(raw_num)
 
     if not cand_street or cand_civic is None:
         return False
@@ -904,33 +981,37 @@ def _parse_agcom_municipal_csv(data: bytes) -> dict[str, dict[str, Any]]:
             continue
 
         rows_by_istat[codice_istat] = {
-            "ftth_coverage_desi_pct": _parse_italian_pct(raw_row.get(desi_col)),
+            "ftth_coverage_desi_pct": parse_italian_float(
+                raw_row.get(desi_col), allow_thousands_dot=True
+            ),
             "ftth_coverage_20m_pct": (
-                _parse_italian_pct(raw_row.get(cov20_col)) if cov20_col else None
+                parse_italian_float(raw_row.get(cov20_col), allow_thousands_dot=True)
+                if cov20_col
+                else None
             ),
             "desi_confidence": _clean_dash(raw_row.get(conf_col)) if conf_col else None,
             "resident_households": (
-                _parse_italian_int(raw_row.get(res_hh_col)) if res_hh_col else None
+                parse_italian_int(raw_row.get(res_hh_col)) if res_hh_col else None
             ),
             "ftth_households": (
-                _parse_italian_int(raw_row.get(ftth_hh_col)) if ftth_hh_col else None
+                parse_italian_int(raw_row.get(ftth_hh_col)) if ftth_hh_col else None
             ),
             "postal_addresses": (
-                _parse_italian_int(raw_row.get(postal_col)) if postal_col else None
+                parse_italian_int(raw_row.get(postal_col)) if postal_col else None
             ),
             "ftth_postal_addresses": (
-                _parse_italian_int(raw_row.get(ftth_postal_col)) if ftth_postal_col else None
+                parse_italian_int(raw_row.get(ftth_postal_col)) if ftth_postal_col else None
             ),
-            "grid_20m_cells": _parse_italian_int(raw_row.get(grid_col)) if grid_col else None,
+            "grid_20m_cells": parse_italian_int(raw_row.get(grid_col)) if grid_col else None,
             "ftth_grid_20m_cells": (
-                _parse_italian_int(raw_row.get(ftth_grid_col)) if ftth_grid_col else None
+                parse_italian_int(raw_row.get(ftth_grid_col)) if ftth_grid_col else None
             ),
             "details": {
                 "ftth_households_20m": (
-                    _parse_italian_int(raw_row.get(ftth_hh20_col)) if ftth_hh20_col else None
+                    parse_italian_int(raw_row.get(ftth_hh20_col)) if ftth_hh20_col else None
                 ),
                 "fttc_grid_20m_cells": (
-                    _parse_italian_int(raw_row.get(fttc_grid_col)) if fttc_grid_col else None
+                    parse_italian_int(raw_row.get(fttc_grid_col)) if fttc_grid_col else None
                 ),
             },
         }
@@ -1446,15 +1527,11 @@ class AgcomClient:
         cand_attrs: dict[str, Any] = raw_cand_attrs if isinstance(raw_cand_attrs, dict) else {}
         agcom_ids = cand_attrs.get("AgcomIds")
         nested_grid_id = agcom_ids.get("gridid_20m") if isinstance(agcom_ids, dict) else None
-        raw_grid_id = _clean_dash(
-            nested_grid_id
-            or cand_attrs.get("Identificativo cella 20 metri")
-            or cand_attrs.get("key_str_grid_20")
-        )
-        grid_id = (
-            raw_grid_id
-            if raw_grid_id is not None and _SAFE_GRID_ID_RE.fullmatch(raw_grid_id)
-            else None
+        grid_id = _first_clean(
+            _clean_grid_id,
+            nested_grid_id,
+            cand_attrs.get("Identificativo cella 20 metri"),
+            cand_attrs.get("key_str_grid_20"),
         )
 
         raw_location = cand_res.get("location")
@@ -1506,10 +1583,10 @@ class AgcomClient:
         fttc_best = _clean_tech_best(attrs.get("fttc_best"))
         ftth_wholesalers = _parse_wholesalers(_clean_dash(attrs.get("infrastruttura_ftthb_all")))
         vdsl_wholesalers = _parse_wholesalers(_clean_dash(attrs.get("infrastruttura_vdsl_all")))
-        fwa_count = _parse_italian_int(attrs.get("n_infrastrutture_totali_fwa")) or 0
-        mobile_4g_count = _parse_italian_int(attrs.get("n_infrastrutture_totali_4g"))
-        mobile_5g_count = _parse_italian_int(attrs.get("n_infrastrutture_totali_5g"))
-        mobile_5gdss_count = _parse_italian_int(attrs.get("n_infrastrutture_totali_5gdss"))
+        fwa_count = parse_italian_int(attrs.get("n_infrastrutture_totali_fwa")) or 0
+        mobile_4g_count = parse_italian_int(attrs.get("n_infrastrutture_totali_4g"))
+        mobile_5g_count = parse_italian_int(attrs.get("n_infrastrutture_totali_5g"))
+        mobile_5gdss_count = parse_italian_int(attrs.get("n_infrastrutture_totali_5gdss"))
         speed_down_exp = _parse_optional_float(
             attrs.get("speed_down_exp"),
             allow_thousands_dot=True,
@@ -1570,7 +1647,7 @@ class AgcomClient:
             loc_wkid=loc_wkid,
         )
 
-        grid_20m_id = _clean_dash(attrs.get("key_str_grid_20")) or fallback_grid_id
+        grid_20m_id = _first_clean(_clean_grid_id, attrs.get("key_str_grid_20"), fallback_grid_id)
         data_date = normalize_iso_date(
             _clean_dash(attrs.get("wired_data")),
             prefer_day_first=True,
@@ -1652,6 +1729,7 @@ __all__ = [
     "AGCOM_FIND_CANDIDATES_URL",
     "AGCOM_GEOCODE_BASE_URL",
     "AGCOM_GRID20_QUERY_URL",
+    "AGCOM_MAX_DISCOVERY_PAGES",
     "AGCOM_META_CACHE_KEY",
     "AGCOM_SUGGEST_URL",
     "REPORTISTICA_TITLE_RE",

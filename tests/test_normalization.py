@@ -341,6 +341,128 @@ class TestTextAndDugNormalization:
         assert street_match_score(requested, candidate) < 0.55
         assert street_match_score(candidate, requested) < 0.55
 
+    def test_r5a1_r5d1_stopword_initials_preserved_and_contradicting_rejected(self) -> None:
+        """R5A-1 / R5D-1: leading initials A./D./I./L. are preserved; contradicting pairs <0.55."""
+        # Contradicting initials against full given name
+        for init in ("A", "D", "I", "L"):
+            score_ab = street_match_score(f"Via {init}. Garibaldi", "Via Giuseppe Garibaldi")
+            score_ba = street_match_score("Via Giuseppe Garibaldi", f"Via {init}. Garibaldi")
+            assert score_ab == score_ba
+            assert score_ab < 0.55, f"Via {init}. Garibaldi falsely matched Giuseppe: {score_ab}"
+
+        # All contradicting (X, Y) pairs across A..Z must score < 0.55 and be symmetric
+        letters = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+        for i, x in enumerate(letters):
+            for y in letters[i + 1 :]:
+                s1 = street_match_score(f"Via {x}. Garibaldi", f"Via {y}. Garibaldi")
+                s2 = street_match_score(f"Via {y}. Garibaldi", f"Via {x}. Garibaldi")
+                assert s1 == s2
+                assert s1 < 0.55, f"Via {x}. vs Via {y}. Garibaldi = {s1}"
+
+        # Diaz contradicting cases
+        assert street_match_score("Via A. Diaz", "Via Giovanni Diaz") < 0.55
+        assert street_match_score("Via Giovanni Diaz", "Via A. Diaz") < 0.55
+        assert street_match_score("Via A. Diaz", "Via G. Diaz") < 0.55
+        assert street_match_score("Via G. Diaz", "Via A. Diaz") < 0.55
+
+        # Valid initial matches (including patronymic and regal)
+        valid_pairs = [
+            ("Via A. Diaz", "Via Armando Diaz", 0.85),
+            ("Via D. Alighieri", "Via Dante Alighieri", 0.85),
+            ("Via D. Manin", "Via Daniele Manin", 0.85),
+            ("Via L. Battisti", "Via Lucio Battisti", 0.85),
+            ("Via L. Da Vinci", "Via Leonardo Da Vinci", 0.85),
+            ("Via I. Nievo", "Via Ippolito Nievo", 0.85),
+            ("Via L. Vinci", "Via Leonardo Da Vinci", 0.80),
+            ("Via A. Emanuele", "Via Alberto Emanuele II", 0.80),
+            ("Via G. A. Borgese", "Via Giuseppe Antonio Borgese", 0.85),
+        ]
+        for a, b, min_score in valid_pairs:
+            s_ab = street_match_score(a, b)
+            s_ba = street_match_score(b, a)
+            assert s_ab == s_ba, f"Asymmetry for {a!r} vs {b!r}: {s_ab} != {s_ba}"
+            assert s_ab >= min_score, f"{a!r} vs {b!r} scored {s_ab} < {min_score}"
+
+        # Contradicting initial with regal numeral and second initial
+        assert street_match_score("Via A. Emanuele", "Via Vittorio Emanuele II") < 0.55
+        assert street_match_score("Via G. A. Borgese", "Via G. M. Borgese") < 0.55
+
+        # Apostrophe elisions stay stopwords (D'Azeglio, dell'Orso, l'Aquila)
+        assert street_match_score("Via D'Azeglio", "Via Massimo D'Azeglio") >= 0.80
+        assert street_match_score("Via Massimo D'Azeglio", "Via D'Azeglio") >= 0.80
+        assert street_match_score("Via d'Annunzio", "Via Gabriele d'Annunzio") >= 0.80
+        assert street_match_score("Via dell'Orso", "Via dell Orso") == 1.0
+        assert street_match_score("Via dell'Orso", "Via Orso") >= 0.80
+        assert street_match_score("Via L'Aquila", "Via Aquila") == 1.0
+        assert street_body_tokens("Via D'Azeglio") == frozenset({"azeglio"})
+        assert street_body_tokens("Via L'Aquila") == frozenset({"aquila"})
+        assert street_body_tokens("Via A. Garibaldi") == frozenset({"a", "garibaldi"})
+
+    def test_r5a2_r5d3_r5d5_r5b9_ss_saints_highways_and_query_variants(self) -> None:
+        """R5A-2 / R5D-3 / R5D-5 / R5B-9: SS saints, dotted S.S., Via S.S. 16, query variants."""
+        # Non-numbered SS. must NEVER expand to 'strada statale'
+        assert normalize_dug_prefix("SS. Apostoli") == "ss apostoli"
+        assert normalize_dug_prefix("SS. Annunziata") == "ss annunziata"
+        assert normalize_dug_prefix("SS. Trinità") == "ss trinita"
+        assert normalize_dug_prefix("S.S. Trinità") == "ss trinita"
+        assert normalize_dug_prefix("Via S.S. Trinità") == "via ss trinita"
+
+        # Dotted S.S. matches SS. and Santissima >= 0.95
+        assert street_match_score("Via S.S. Trinità", "Via SS. Trinità") == 1.0
+        assert street_match_score("Via S.S. Trinità", "Via Santissima Trinità") >= 0.95
+        assert street_match_score("Via Santissima Trinità", "Via S.S. Trinità") >= 0.95
+        assert street_match_score("SS. Apostoli", "Santi Apostoli") >= 0.95
+
+        # Via S.S. 16 / Via S.P. 25 highway normalization
+        assert street_match_score("Via S.S. 16", "Strada Statale 16") == 1.0
+        assert street_match_score("Via S.S. 16", "SS 16") == 1.0
+        assert street_match_score("Via SS 16", "Strada Statale 16") == 1.0
+        assert street_match_score("Via S.P. 25", "Strada Provinciale 25") == 1.0
+        assert street_match_score("Via SP 25", "Strada Provinciale 25") == 1.0
+        assert street_match_score("Via S.R. 11", "Strada Regionale 11") == 1.0
+        assert street_match_score("Via S.C. 5", "Strada Comunale 5") == 1.0
+
+        # Query variants for SS., S., and leading given-name initials
+        apostoli = generate_street_query_variants("Piazza SS. Apostoli")
+        assert len(apostoli) <= 5
+        assert "piazza santi apostoli" in apostoli
+        assert "piazza santissima apostoli" in apostoli
+        assert "apostoli" in apostoli
+
+        annunziata = generate_street_query_variants("Piazza SS. Annunziata")
+        assert len(annunziata) <= 5
+        assert "piazza santissima annunziata" in annunziata
+        assert "piazza santi annunziata" in annunziata
+        assert "annunziata" in annunziata
+
+        san_marco = generate_street_query_variants("Via S. Marco")
+        assert len(san_marco) <= 5
+        assert "via san marco" in san_marco
+
+        emanuele = generate_street_query_variants("Corso V. Emanuele II")
+        assert len(emanuele) <= 4
+        assert "corso emanuele ii" in emanuele
+
+        garibaldi = generate_street_query_variants("Via G. Garibaldi")
+        assert len(garibaldi) <= 4
+        assert "via garibaldi" in garibaldi
+
+    @pytest.mark.parametrize(
+        ("requested", "candidate"),
+        [
+            ("Via Marco", "Via S. Marco"),
+            ("Via Croce", "Via Santissima Croce"),
+            ("Via Pietro", "Via Santissimo Pietro"),
+            ("Via Apostoli", "Via Santissimi Apostoli"),
+            ("Via Anime", "Via Santissime Anime"),
+        ],
+    )
+    def test_r5a3_saint_subset_blocking_tokens(self, requested: str, candidate: str) -> None:
+        """R5A-3: 's' and 'santissim*' block false subset matches while S.<->San stays 0.95."""
+        assert street_match_score(requested, candidate) < 0.55
+        assert street_match_score(candidate, requested) < 0.55
+        assert street_match_score("Via S. Marco", "Via San Marco") == 0.95
+
 
 class TestIstatDateAndSardegna:
     def test_is_ascii_digits(self) -> None:
@@ -465,6 +587,24 @@ class TestIstatDateAndSardegna:
     ) -> None:
         """R4A-10: dash/NA placeholders, strict ISO time/TZ suffix, and 2-digit year pivot."""
         assert normalize_iso_date(raw) == expected
+
+    @pytest.mark.parametrize(
+        "invalid_ts",
+        [
+            "2026-06-18T25:00:00Z",
+            "2026-06-18T12:60:00Z",
+            "2026-06-18T12:00:60Z",
+            "2026-06-18T12:00:00+25:00",
+            "2026-06-18T12:00:00-02:60",
+            "18/06/2026 25:00:00",
+            "18/06/2026 12:60:00",
+        ],
+    )
+    def test_r5d7_normalize_iso_date_rejects_out_of_range_time_components(
+        self, invalid_ts: str
+    ) -> None:
+        """R5D-7: out-of-range ISO/DMY time components must NOT silently truncate to date."""
+        assert normalize_iso_date(invalid_ts) == invalid_ts
 
     def test_sardegna_prov_sigle_contains_historic_and_2026(self) -> None:
         assert isinstance(SARDEGNA_PROV_SIGLE, frozenset)
@@ -1001,6 +1141,106 @@ class TestParseAddressAndCivico:
         assert parsed.street == expected_street
         assert parsed.civico == expected_civico
         assert parsed.civic_key == expected_key
+
+    @pytest.mark.parametrize(
+        ("raw", "expected_street", "expected_civico", "expected_key"),
+        [
+            ("LOCALITA' LAGHI, 197, BIS", "LOCALITA' LAGHI", "197 BIS", CivicKey("197", "BIS", "")),
+            (
+                "LOCALITA' LAGHI, 197, BIS, 47863 Montecopiolo",
+                "LOCALITA' LAGHI",
+                "197 BIS",
+                CivicKey("197", "BIS", ""),
+            ),
+            ("VIA ROMA, 10, A", "VIA ROMA", "10 A", CivicKey("10", "A", "")),
+            ("VIA ROMA, 10, B", "VIA ROMA", "10 B", CivicKey("10", "B", "")),
+            ("VIA ROMA, 10, TER", "VIA ROMA", "10 TER", CivicKey("10", "TER", "")),
+            ("VIA ROMA, 10, R", "VIA ROMA", "10 R", CivicKey("10", "", "R")),
+            ("VIA ROMA, 10, ROSSO", "VIA ROMA", "10 ROSSO", CivicKey("10", "", "R")),
+            ("VIA ROMA, 10, N", "VIA ROMA", "10 N", CivicKey("10", "", "N")),
+            ("VIA ROMA, 10, NERO", "VIA ROMA", "10 NERO", CivicKey("10", "", "N")),
+            ("VIA ROMA, 10/A, ROSSO", "VIA ROMA", "10/A ROSSO", CivicKey("10", "A", "R")),
+            ("VIA ROMA 10, BIS", "VIA ROMA", "10 BIS", CivicKey("10", "BIS", "")),
+            ("VIA ROMA, 10, A, ROSSO", "VIA ROMA", "10 A ROSSO", CivicKey("10", "A", "R")),
+        ],
+    )
+    def test_r5a4_r5d2_comma_separated_civic_exponents_and_colors(
+        self,
+        raw: str,
+        expected_street: str,
+        expected_civico: str,
+        expected_key: CivicKey,
+    ) -> None:
+        """R5A-4 / R5D-2: comma-separated civic exponents/colors are combined, never dropped."""
+        parsed = parse_address_and_civico(raw)
+        assert parsed.street == expected_street
+        assert parsed.civico == expected_civico
+        assert parsed.civic_key == expected_key
+
+    def test_r5d4_hyphen_unit_chain_bare_unit_kw_and_bis_slash_a(self) -> None:
+        """R5D-4: hyphenated unit chains, bare unit keyword guard, bis/A inline split, <5ms."""
+        p_hyphen = parse_address_and_civico("Via Roma 10 - Scala B - Int. 3")
+        assert p_hyphen.street == "Via Roma"
+        assert p_hyphen.civico == "10"
+        assert p_hyphen.civic_key == CivicKey("10", "", "")
+        assert p_hyphen.unit_info is not None
+        assert "scala b" in p_hyphen.unit_info.lower()
+        assert "int. 3" in p_hyphen.unit_info.lower()
+
+        p_bare_unit = parse_address_and_civico("Via Roma int. 3")
+        assert p_bare_unit.street == "Via Roma int. 3"
+        assert p_bare_unit.civico is None
+        assert p_bare_unit.civic_key is None
+
+        p_bis_a = parse_address_and_civico("Via Roma 10 bis/A")
+        assert p_bis_a.street == "Via Roma"
+        assert p_bis_a.civico == "10 bis/A"
+        assert p_bis_a.civic_key == CivicKey("10", "BIS/A", "")
+
+        p_bis_a_unit = parse_address_and_civico("Via Roma 10 bis/A - Int. 3")
+        assert p_bis_a_unit.street == "Via Roma"
+        assert p_bis_a_unit.civico == "10 bis/A"
+        assert p_bis_a_unit.civic_key == CivicKey("10", "BIS/A", "")
+        assert p_bis_a_unit.unit_info == "Int. 3"
+
+        # Adversarial hyphenated unit chain timing (<5ms)
+        adversarial = "Via Roma 1 " + "p.1 - " * 40 + "!"
+        start = time.perf_counter()
+        parse_address_and_civico(adversarial)
+        elapsed = time.perf_counter() - start
+        assert elapsed < 0.005, f"Potential ReDoS in hyphenated unit regex: {elapsed * 1000:.2f}ms"
+
+    def test_r5_all_normalization_regexes_under_5ms_on_adversarial_inputs(self) -> None:
+        """All compiled regexes in normalization.py must stay strictly < 5ms on 256-char inputs."""
+        import re
+
+        from fibra_italia_mcp import normalization
+
+        patterns: list[tuple[str, re.Pattern[str]]] = []
+        for name, val in vars(normalization).items():
+            if isinstance(val, re.Pattern):
+                patterns.append((name, val))
+            elif isinstance(val, tuple):
+                for idx, item in enumerate(val):
+                    if isinstance(item, tuple) and item and isinstance(item[0], re.Pattern):
+                        patterns.append((f"{name}[{idx}]", item[0]))
+
+        probes = [
+            "Via Roma 1 " + "p.1 - " * 42 + "!",
+            "Via Roma 1 " + "p.no1 " * 42 + "!",
+            "s. " * 85 + "!",
+            "1/" + "0" * 250 + "!",
+            "10 - " * 51 + "!",
+            "2026-06-18T" + "1" * 240 + "!",
+            "a" * 255 + "!",
+        ]
+        assert len(patterns) >= 20
+        for name, pat in patterns:
+            for probe in probes:
+                t0 = time.perf_counter()
+                pat.search(probe)
+                elapsed = time.perf_counter() - t0
+                assert elapsed < 0.005, f"Regex {name} took {elapsed * 1000:.2f}ms on probe"
 
 
 class TestSharedCrossAdapterHelpers:

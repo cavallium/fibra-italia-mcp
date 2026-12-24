@@ -215,6 +215,58 @@ class TestLiveCivicCoverage:
         assert resp.verdict is not None
         assert resp.verdict.ftth_available == "yes"
 
+    async def test_r5d2_montecopiolo_localita_laghi_197_bis_vs_197(
+        self,
+        live_service: FibraItaliaService,
+    ) -> None:
+        """R5D-2: 'LOCALITA' LAGHI, 197, BIS' matches '197 BIS' (EGON 380600437250918), not 197."""
+        resp_bis = await live_service.check_address_fiber(
+            comune="Montecopiolo",
+            indirizzo="LOCALITA' LAGHI",
+            civico="197 BIS",
+        )
+        assert resp_bis.status == "ok", f"197 BIS: {resp_bis.model_dump()}"
+        pnrr_bis = resp_bis.sources["connetti_pnrr_1g"]
+        assert pnrr_bis.status == "ok"
+        assert pnrr_bis.egon_id == "380600437250918"
+
+        resp_plain = await live_service.check_address_fiber(
+            comune="Montecopiolo",
+            indirizzo="LOCALITA' LAGHI",
+            civico="197",
+        )
+        assert resp_plain.status == "ok", f"197: {resp_plain.model_dump()}"
+        pnrr_plain = resp_plain.sources["connetti_pnrr_1g"]
+        assert pnrr_plain.status == "not_found"
+
+    async def test_r5d3_roma_piazza_ss_apostoli_50_aruba_and_agcom_ok(
+        self,
+        live_service: FibraItaliaService,
+    ) -> None:
+        """R5D-3: 'Piazza SS. Apostoli' resolves on both Aruba live and AGCOM Visura 20m."""
+        resp = await live_service.check_address_fiber(
+            comune="Roma",
+            indirizzo="Piazza SS. Apostoli",
+            civico="50",
+        )
+        assert resp.status == "ok", f"Unexpected response: {resp.model_dump()}"
+        assert resp.sources["aruba_live"].status == "ok"
+        assert resp.sources["agcom_visura_20m"].status == "ok"
+
+    async def test_r5d3_firenze_piazza_ss_annunziata_1_aruba_and_agcom_ok(
+        self,
+        live_service: FibraItaliaService,
+    ) -> None:
+        """R5D-3: 'Piazza SS. Annunziata' resolves on both Aruba live and AGCOM Visura 20m."""
+        resp = await live_service.check_address_fiber(
+            comune="Firenze",
+            indirizzo="Piazza SS. Annunziata",
+            civico="1",
+        )
+        assert resp.status == "ok", f"Unexpected response: {resp.model_dump()}"
+        assert resp.sources["aruba_live"].status == "ok"
+        assert resp.sources["agcom_visura_20m"].status == "ok"
+
 
 class TestLiveMunicipalCoverage:
     async def test_milano_municipal_coverage(
@@ -397,3 +449,47 @@ class TestLiveMunicipalCoverage:
         assert resp.connetti.status == "ok"
         assert resp.connetti.civici_total is not None
         assert resp.connetti.civici_total > 0
+
+    async def test_r5d9_historic_code_041033_resolves_to_montecopiolo_with_civici(
+        self,
+        live_service: FibraItaliaService,
+    ) -> None:
+        """R5D-9: historic ISTAT code 041033 resolves to Montecopiolo (099030) with PNRR civici."""
+        resp = await live_service.get_municipality_coverage(comune="041033")
+        assert resp.status == "ok", f"Unexpected response: {resp.model_dump()}"
+        assert resp.municipality is not None
+        assert resp.municipality.comune == "Montecopiolo"
+        assert resp.municipality.codice_istat == "099030"
+        assert resp.connetti is not None
+        assert resp.connetti.status == "ok"
+        assert resp.connetti.civici_total is not None
+        assert resp.connetti.civici_total > 0
+
+    async def test_r5_livo_co_vs_tn_distinct_istat_and_operators(
+        self,
+        live_service: FibraItaliaService,
+    ) -> None:
+        """R5: homonym Livo (CO) vs Livo (TN) resolve to distinct ISTAT codes & PNRR operators."""
+        resp_co = await live_service.get_municipality_coverage(
+            comune="Livo",
+            provincia="CO",
+            include_bul_details=False,
+        )
+        resp_tn = await live_service.get_municipality_coverage(
+            comune="Livo",
+            provincia="TN",
+            include_bul_details=False,
+        )
+
+        assert resp_co.status == "ok", f"Livo CO: {resp_co.model_dump()}"
+        assert resp_tn.status == "ok", f"Livo TN: {resp_tn.model_dump()}"
+        assert resp_co.municipality is not None
+        assert resp_tn.municipality is not None
+        assert resp_co.municipality.codice_istat == "013130"
+        assert resp_tn.municipality.codice_istat == "022106"
+        assert resp_co.connetti is not None
+        assert resp_tn.connetti is not None
+        assert resp_co.connetti.status == "ok"
+        assert resp_tn.connetti.status == "ok"
+        assert resp_co.connetti.assigned_operator == "Open Fiber"
+        assert resp_tn.connetti.assigned_operator == "FiberCop"

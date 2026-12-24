@@ -65,6 +65,12 @@ DEFAULT_MUNICIPAL_TIMEOUT_SECONDS: float = 30.0
 MAX_LOCATION_INPUT_LENGTH: int = 256
 MAX_QUALIFIER_INPUT_LENGTH: int = 64
 
+# Verified historic pre-transfer ISTAT codes (Legge 84/2021, Marche -> Emilia-Romagna)
+_HISTORIC_CROSS_REGION_CODE_MAP: dict[str, str] = {
+    "041033": "099030",  # Montecopiolo (PU, Marche -> RN, Emilia-Romagna)
+    "041060": "099031",  # Sassofeltrio (PU, Marche -> RN, Emilia-Romagna)
+}
+
 _READ_ONLY_TOOL_ANNOTATIONS: Any = (
     ToolAnnotations.model_validate(
         {
@@ -454,13 +460,45 @@ class FibraItaliaService:
         if self._owns_http_client and not self.http_client.is_closed:
             await self.http_client.aclose()
 
-    async def _resolve_historic_sardegna(
+    async def _resolve_transferred_istat_code(
+        self,
+        hist_padded: str,
+        target_code: str,
+        caveats: list[str],
+    ) -> MunicipalityRef | None:
+        try:
+            mapped, _, resolve_caveats = await self.istat.resolve_municipality(target_code)
+        except Exception as exc:
+            logger.warning(
+                "ISTAT lookup failed during historic cross-region fallback (%s)",
+                type(exc).__name__,
+            )
+            return None
+        if mapped is None:
+            return None
+
+        for caveat in resolve_caveats:
+            if caveat not in caveats:
+                caveats.append(caveat)
+        caveats.append(
+            f"Translated historic ISTAT code '{hist_padded}' (pre-transfer, Legge 84/2021) "
+            f"to current ISTAT code '{mapped.codice_istat}' ({mapped.comune}, "
+            f"{mapped.sigla_provincia})."
+        )
+        return mapped
+
+    async def _resolve_historic_code(
         self,
         raw: str,
         caveats: list[str],
     ) -> MunicipalityRef | None:
         if not (is_ascii_digits(raw) and 4 <= len(raw) <= 6):
             return None
+        hist_padded = normalize_istat_code(raw)
+        target_code = _HISTORIC_CROSS_REGION_CODE_MAP.get(hist_padded)
+        if target_code is not None:
+            return await self._resolve_transferred_istat_code(hist_padded, target_code, caveats)
+
         try:
             historic = await self.connetti.resolve_historic_code(raw)
         except Exception as exc:
@@ -481,7 +519,6 @@ class FibraItaliaService:
         if mapped is None:
             return None
 
-        hist_padded = normalize_istat_code(raw)
         caveats.append(
             f"Translated historic pre-2026 ISTAT code '{hist_padded}' to 2026 "
             f"ISTAT code '{mapped.codice_istat}' ({mapped.comune}, {mapped.sigla_provincia})."
@@ -493,7 +530,7 @@ class FibraItaliaService:
         comune: str,
         provincia: str | None = None,
     ) -> tuple[MunicipalityRef | None, list[DisambiguationCandidate], list[str], str | None]:
-        """Resolve municipality via ISTAT with reverse historic Sardegna procom2021 fallback.
+        """Resolve municipality via ISTAT with historic ISTAT code fallback.
 
         Returns (municipality, candidates, caveats, error).
         """
@@ -510,7 +547,7 @@ class FibraItaliaService:
         if candidates:
             return None, candidates, caveats, None
 
-        mapped = await self._resolve_historic_sardegna(raw, caveats)
+        mapped = await self._resolve_historic_code(raw, caveats)
         if mapped is not None:
             return mapped, [], caveats, None
 
@@ -894,12 +931,14 @@ def _register_tool(
 ) -> Any:
     if annotations is not None and _tool_accepts_annotations(mcp.tool):
         try:
-            return mcp.tool(annotations=annotations)(fn)
+            decorator = mcp.tool(annotations=annotations)
         except TypeError:
             logger.debug(
                 "MCP SDK tool() rejected annotations kwarg; registering %s without annotations",
                 getattr(fn, "__name__", "<tool>"),
             )
+        else:
+            return decorator(fn)
     return mcp.tool()(fn)
 
 
@@ -957,8 +996,11 @@ def create_mcp_server(service: FibraItaliaService | None = None) -> FastMCP:
 
         Args:
             comune: Italian municipality name, 4-to-6 digit ISTAT code (including historic
-                pre-2026 Sardegna codes), or 4-char cadastral code. Must be an
-                administrative comune, not a frazione (e.g. 'Venezia', not 'Mestre').
+                pre-2026 Sardegna codes like '090047'/'90047' -> Olbia and Legge 84/2021
+                cross-region transfer codes '041033'/'41033' -> '099030' Montecopiolo RN
+                and '041060'/'41060' -> '099031' Sassofeltrio RN, with Connetti procom2021
+                fallback), or 4-char cadastral code. Must be an administrative comune,
+                not a frazione (e.g. 'Venezia', not 'Mestre').
             indirizzo: Street name (e.g. 'Via Torino', or 'Via Torino, 2' when civico
                 is omitted).
             civico: Civic number including any exponent/color (e.g. '2', '2/A',
@@ -998,7 +1040,10 @@ def create_mcp_server(service: FibraItaliaService | None = None) -> FastMCP:
 
         Args:
             comune: Italian municipality name, 4-to-6 digit ISTAT code (including historic
-                pre-2026 Sardegna codes like '090047'), or 4-char cadastral code.
+                pre-2026 Sardegna codes like '090047'/'90047' -> Olbia and Legge 84/2021
+                cross-region transfer codes '041033'/'41033' -> '099030' Montecopiolo RN
+                and '041060'/'41060' -> '099031' Sassofeltrio RN, with Connetti procom2021
+                fallback), or 4-char cadastral code.
             provincia: Optional 2-letter province sigla (e.g. 'BG', 'LE') or province
                 name to disambiguate homonym municipalities.
             include_bul_details: Whether to fetch Infratel BUL white-area work progress

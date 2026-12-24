@@ -242,12 +242,16 @@ _PA_REQUIRED_SIGLA: dict[str, str] = {
 }
 
 
+def _is_word_prefix(longer: str, shorter: str) -> bool:
+    return longer.startswith(f"{shorter} ")
+
+
 def _regions_match(a: str, b: str) -> bool:
     ca = canonicalize_region_name(a)
     cb = canonicalize_region_name(b)
     if not ca or not cb:
         return False
-    if ca == cb or ca.startswith(cb) or cb.startswith(ca):
+    if ca == cb or _is_word_prefix(ca, cb) or _is_word_prefix(cb, ca):
         return True
     return (ca == "trentino alto adige" and cb in _TAA_PA_KEYS) or (
         cb == "trentino alto adige" and ca in _TAA_PA_KEYS
@@ -375,12 +379,39 @@ def _build_istat_index(data: bytes) -> _IstatIndex:
     )
 
 
+def _lookup_tier_for_keys(
+    index_map: dict[str, list[MunicipalityRef]],
+    keys: list[str],
+) -> list[MunicipalityRef]:
+    found: list[MunicipalityRef] = []
+    for key in keys:
+        if not key:
+            continue
+        for ref in index_map.get(key, ()):
+            if ref not in found:
+                found.append(ref)
+    return found
+
+
+def _name_key_groups(raw_name: str, norm_name: str) -> list[list[str]]:
+    groups: list[list[str]] = [[norm_name]]
+    if "/" not in raw_name:
+        return groups
+    split_keys: list[str] = []
+    for seg in raw_name.split("/"):
+        seg_norm = normalize_text(seg)
+        if seg_norm and seg_norm != norm_name and seg_norm not in split_keys:
+            split_keys.append(seg_norm)
+    if split_keys:
+        groups.append(split_keys)
+    return groups
+
+
 class IstatRepository:
     """Loads, caches, indexes, and resolves Italian municipalities from ISTAT XLSX."""
 
     def __init__(self, client: httpx.AsyncClient, cache: DiskCache) -> None:
         self._client = client
-        self._cache = cache
         self._loader: CachedDatasetLoader[_IstatIndex] = CachedDatasetLoader(
             cache=cache,
             key=ISTAT_CACHE_KEY,
@@ -405,31 +436,23 @@ class IstatRepository:
             return [f"ISTAT municipality dataset served from stale cache (age: {int(stale_age)}s)."]
         return []
 
-    def _lookup_name_candidates(self, norm_name: str) -> list[MunicipalityRef]:
-        """Look up candidates: exact -> bilingual -> compact -> preposition-stripped."""
+    def _iter_name_candidate_tiers(self, raw_name: str) -> Iterator[list[MunicipalityRef]]:
+        """Yield candidates in priority order across tiers and '/'-split bilingual segments."""
+        norm_name = normalize_text(raw_name)
+        if not norm_name:
+            return
         index = self._index
-        exact = index.by_name.get(norm_name)
-        if exact:
-            return exact
-        bilingual = index.by_bilingual.get(norm_name)
-        if bilingual:
-            return bilingual
-        compact = index.by_compact.get(norm_name.replace(" ", ""))
-        if compact:
-            return compact
-        alias_key = _strip_city_prepositions(norm_name)
-        if alias_key:
-            return index.by_alias.get(alias_key) or []
-        return []
-
-    async def get_by_istat(self, code: str | int) -> MunicipalityRef | None:
-        """Look up a municipality directly by its 4-to-6 digit ISTAT code."""
-        await self.ensure_loaded()
-        try:
-            normalized = normalize_istat_code(code)
-        except ValueError:
-            return None
-        return self._index.by_istat.get(normalized)
+        tier_specs = (
+            (index.by_name, lambda k: k),
+            (index.by_bilingual, lambda k: k),
+            (index.by_compact, lambda k: k.replace(" ", "")),
+            (index.by_alias, _strip_city_prepositions),
+        )
+        for keys in _name_key_groups(raw_name, norm_name):
+            for tier_map, transform in tier_specs:
+                candidates = _lookup_tier_for_keys(tier_map, [transform(k) for k in keys])
+                if candidates:
+                    yield candidates
 
     async def resolve_by_name_and_region(
         self,
@@ -438,21 +461,50 @@ class IstatRepository:
     ) -> MunicipalityRef | None:
         """Resolve a municipality uniquely by Italian/bilingual name and region."""
         await self.ensure_loaded()
-        norm_name = normalize_text(name)
-        if not norm_name or not regione.strip():
+        raw = name.strip()
+        if not normalize_text(raw) or not regione.strip():
             return None
 
         required_sigla = _PA_REQUIRED_SIGLA.get(canonicalize_region_name(regione))
-        candidates = self._lookup_name_candidates(norm_name)
-        matches = [
-            c
-            for c in candidates
-            if _regions_match(c.regione, regione)
-            and (required_sigla is None or c.sigla_provincia.upper() == required_sigla)
-        ]
-        if len(matches) == 1:
-            return matches[0]
+        for candidates in self._iter_name_candidate_tiers(raw):
+            matches = [
+                c
+                for c in candidates
+                if _regions_match(c.regione, regione)
+                and (required_sigla is None or c.sigla_provincia.upper() == required_sigla)
+            ]
+            if len(matches) == 1:
+                return matches[0]
+            if len(matches) > 1:
+                return None
         return None
+
+    def _resolve_by_name_with_provincia(
+        self,
+        raw: str,
+        prov_raw: str,
+        caveats: list[str],
+    ) -> tuple[MunicipalityRef | None, list[DisambiguationCandidate]]:
+        had_any = False
+        for candidates in self._iter_name_candidate_tiers(raw):
+            had_any = True
+            tier_caveats: list[str] = []
+            filtered = _filter_by_provincia(candidates, prov_raw, tier_caveats)
+            if not filtered:
+                continue
+            caveats.extend(tier_caveats)
+            if len(filtered) == 1:
+                return filtered[0], []
+            return None, [_to_candidate(c) for c in filtered]
+
+        if had_any:
+            caveats.append(f"No municipality named '{raw}' matched provincia '{prov_raw}'.")
+        else:
+            caveats.append(
+                f"Municipality '{raw}' was not found in ISTAT anagrafica. "
+                "If this is a frazione or locality, pass the parent administrative comune name."
+            )
+        return None, []
 
     async def resolve_municipality(
         self,
@@ -475,26 +527,18 @@ class IstatRepository:
             ref = self._index.by_catastale.get(raw.upper())
             return ref, [], caveats
 
-        # 3. Exact normalized Italian name with bilingual, compact, and alias fallbacks
-        norm_name = normalize_text(raw)
-        candidates = self._lookup_name_candidates(norm_name)
+        # 3. Normalized Italian name with bilingual, compact, alias, and '/'-split fallbacks
+        if provincia is not None and provincia.strip():
+            ref, cands = self._resolve_by_name_with_provincia(raw, provincia.strip(), caveats)
+            return ref, cands, caveats
+
+        candidates = next(self._iter_name_candidate_tiers(raw), [])
         if not candidates:
             caveats.append(
                 f"Municipality '{raw}' was not found in ISTAT anagrafica. "
                 "If this is a frazione or locality, pass the parent administrative comune name."
             )
             return None, [], caveats
-
-        if provincia is not None and provincia.strip():
-            prov_raw = provincia.strip()
-            filtered = _filter_by_provincia(candidates, prov_raw, caveats)
-
-            if not filtered:
-                caveats.append(f"No municipality named '{raw}' matched provincia '{prov_raw}'.")
-                return None, [], caveats
-            if len(filtered) == 1:
-                return filtered[0], [], caveats
-            return None, [_to_candidate(c) for c in filtered], caveats
 
         if len(candidates) == 1:
             return candidates[0], [], caveats

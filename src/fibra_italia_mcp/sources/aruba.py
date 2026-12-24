@@ -84,7 +84,6 @@ ArubaCacheKey = tuple[str, str, str, CivicKey]
 @dataclass(frozen=True, slots=True)
 class _ParsedPlan:
     index: int
-    plan: dict[str, Any]
     fiber_service: dict[str, Any]
     raw_tech: str
     tech_rank: int
@@ -100,6 +99,23 @@ class _ParsedPlan:
     eff_up: float | None
 
 
+def _clean_text(value: Any) -> str:
+    return value.strip() if isinstance(value, str) else ""
+
+
+def _clean_id(value: Any) -> str | None:
+    if isinstance(value, bool) or not isinstance(value, (str, int)):
+        return None
+    cleaned = str(value).strip()
+    return cleaned or None
+
+
+def _is_valid_descriptor(value: Any) -> bool:
+    if isinstance(value, str):
+        return bool(value.strip())
+    return isinstance(value, dict) and bool(value)
+
+
 def _extract_province_sigla(display_name: str) -> str | None:
     matches = _PROV_SIGLA_RE.findall(display_name)
     if not matches:
@@ -108,8 +124,8 @@ def _extract_province_sigla(display_name: str) -> str | None:
 
 
 def _extract_city_names(item: dict[str, Any]) -> tuple[str, str]:
-    display = str(item.get("CityNameDisplay") or "").strip()
-    raw_name = str(item.get("CityName") or "").strip()
+    display = _clean_text(item.get("CityNameDisplay"))
+    raw_name = _clean_text(item.get("CityName"))
     if not raw_name and display:
         raw_name = _TRAILING_PROV_RE.sub("", display).strip()
     return raw_name, display
@@ -127,7 +143,7 @@ def _select_city(
 
     sardegna_matches: list[dict[str, Any]] = []
     for item in candidates:
-        if not isinstance(item, dict) or not str(item.get("CityCode") or "").strip():
+        if not isinstance(item, dict) or _clean_id(item.get("CityCode")) is None:
             continue
         raw_name, display = _extract_city_names(item)
         if not raw_name or not (target_variants & bilingual_name_variants(raw_name)):
@@ -154,10 +170,10 @@ def _select_address(
     for item in candidates:
         if not isinstance(item, dict):
             continue
-        addr_code = item.get("AddressCode")
+        addr_code = _clean_id(item.get("AddressCode"))
         descriptor = item.get("Descriptor")
-        addr_name = str(item.get("AddressName") or "").strip()
-        if not addr_code or not descriptor or not addr_name:
+        addr_name = _clean_text(item.get("AddressName"))
+        if addr_code is None or not _is_valid_descriptor(descriptor) or not addr_name:
             continue
 
         cand_norm = normalize_street(addr_name)
@@ -189,8 +205,8 @@ def _select_house_number(
         if item.get("IsRealAddress") is False:
             continue
         descriptor = item.get("Descriptor")
-        raw_name = str(item.get("HouseNumberName") or "").strip()
-        if not descriptor or not raw_name:
+        raw_name = _clean_id(item.get("HouseNumberName"))
+        if not _is_valid_descriptor(descriptor) or raw_name is None:
             continue
         try:
             cand_key = normalize_civico(raw_name)
@@ -424,11 +440,10 @@ def _parse_plan_configurations(
         speed_spec: dict[str, Any] = raw_ss if isinstance(raw_ss, dict) else {}
 
         raw_tech = (
-            str(fiber_service.get("TechnologyCode") or availability.get("TechnologyCode") or "")
-            .strip()
-            .upper()
-        )
-        provider_code = str(fiber_service.get("ProviderCode") or "").strip().upper()
+            _clean_text(fiber_service.get("TechnologyCode"))
+            or _clean_text(availability.get("TechnologyCode"))
+        ).upper()
+        provider_code = _clean_text(fiber_service.get("ProviderCode")).upper()
         plan_addons = frozenset(_extract_addon_codes(catalog, plan, fiber_service))
 
         max_std_down = _to_positive_float(speed_spec.get("MaxStandardDownload"))
@@ -449,7 +464,6 @@ def _parse_plan_configurations(
         parsed_plans.append(
             _ParsedPlan(
                 index=idx,
-                plan=plan,
                 fiber_service=fiber_service,
                 raw_tech=raw_tech,
                 tech_rank=_TECH_RANK.get(raw_tech, 0),
@@ -783,10 +797,7 @@ class ArubaClient:
                 "Aruba did not find an exact civic number match (base/exponent/color)."
             )
 
-        egon_id_raw = selected_house.get("HouseNumberCode")
-        egon_id = str(egon_id_raw).strip() if egon_id_raw is not None else None
-        if egon_id == "":
-            egon_id = None
+        egon_id = _clean_id(selected_house.get("HouseNumberCode"))
 
         # Step 5a: Check availability at exact street/number descriptor
         availability = await self._fetch_availability(
@@ -906,5 +917,7 @@ __all__ = [
     "ARUBA_API_BASE",
     "ARUBA_BASE_URL",
     "ARUBA_INIT_URL",
+    "ArubaCacheKey",
     "ArubaClient",
+    "ClientFactory",
 ]

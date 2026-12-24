@@ -1008,3 +1008,141 @@ async def test_r4b10_r4b8_istat_pa_sigla_enforcement_and_cached_dataset_loader(
             assert any("stale" in c.lower() for c in cav1)
             assert any("stale" in c.lower() for c in cav2)
             assert parse_calls == 1
+
+
+async def test_r5b10_r5c4_r5d8_istat_tier_fallthrough_bilingual_slash_and_cleanup(
+    tmp_path: Path,
+) -> None:
+    """R5B-10, R5C-4, R5D-8: '/'-split bilingual, tier fallthrough, region boundaries, cleanup."""
+    from fibra_italia_mcp.sources.istat import _regions_match
+
+    # R5B-10: word-boundary prefix guard in _regions_match
+    assert _regions_match("Emilia-Romagna", "Emilia") is True
+    assert _regions_match("Friuli-Venezia Giulia", "Friuli") is True
+    assert _regions_match("Lombardia", "Lom") is False
+    assert _regions_match("Abruzzo", "A") is False
+    assert _regions_match("Molise", "Mo") is False
+
+    # R5D-8: unused get_by_istat removed
+    assert not hasattr(IstatRepository, "get_by_istat")
+
+    rows = [
+        *_sample_rows(),
+        # Exact by_name="San Vito di Cadore" (BL, Veneto) + alias-tier sibling in TV & Lombardia
+        [
+            "05",
+            "025",
+            "025",
+            "051",
+            "025051",
+            "San Vito di Cadore",
+            "San Vito di Cadore",
+            None,
+            2,
+            "Nord-est",
+            "Veneto",
+            "Belluno",
+            1,
+            0,
+            "BL",
+            25051,
+            "I392",
+        ],
+        [
+            "03",
+            "015",
+            "015",
+            "099",
+            "015099",
+            "San Vito del Cadore",
+            "San Vito del Cadore",
+            None,
+            1,
+            "Nord-ovest",
+            "Lombardia",
+            "Milano",
+            1,
+            0,
+            "MI",
+            15099,
+            "Z992",
+        ],
+        # Compact-tier sibling: "Sanremo" (IM, Liguria) vs exact "San Remo" (TO, Piemonte)
+        [
+            "07",
+            "008",
+            "008",
+            "055",
+            "008055",
+            "Sanremo",
+            "Sanremo",
+            None,
+            1,
+            "Nord-ovest",
+            "Liguria",
+            "Imperia",
+            1,
+            0,
+            "IM",
+            8055,
+            "I138",
+        ],
+        [
+            "01",
+            "001",
+            "001",
+            "999",
+            "001999",
+            "San Remo",
+            "San Remo",
+            None,
+            1,
+            "Nord-ovest",
+            "Piemonte",
+            "Torino",
+            1,
+            0,
+            "TO",
+            1999,
+            "Z993",
+        ],
+    ]
+    xlsx_bytes = _build_istat_xlsx(rows)
+    with respx.mock(assert_all_called=True) as mock:
+        mock.get(ISTAT_XLSX_URL).mock(return_value=httpx.Response(200, content=xlsx_bytes))
+        async with create_stateless_client() as client:
+            repo = IstatRepository(client, DiskCache(tmp_path))
+            # R5C-4: unused self._cache removed
+            assert not hasattr(repo, "_cache")
+
+            # R5B-10: reversed '/'-split bilingual input "Bozen/Bolzano"
+            bz_rev, bz_cands, _ = await repo.resolve_municipality("Bozen/Bolzano")
+            assert bz_rev is not None
+            assert bz_cands == []
+            assert bz_rev.codice_istat == "021008"
+
+            bz_rev_prov, _, _ = await repo.resolve_municipality("Bozen/Bolzano", provincia="BZ")
+            assert bz_rev_prov is not None
+            assert bz_rev_prov.codice_istat == "021008"
+
+            bz_rev_reg = await repo.resolve_by_name_and_region("Bozen/Bolzano", "P.A. Bolzano")
+            assert bz_rev_reg is not None
+            assert bz_rev_reg.codice_istat == "021008"
+
+            # R5B-10: tier fallthrough when provincia eliminates by_name candidate
+            sr_im, _, _ = await repo.resolve_municipality("San Remo", provincia="IM")
+            assert sr_im is not None
+            assert sr_im.codice_istat == "008055"
+
+            sv_mi, _, _ = await repo.resolve_municipality("San Vito di Cadore", provincia="MI")
+            assert sv_mi is not None
+            assert sv_mi.codice_istat == "015099"
+
+            # R5B-10: tier fallthrough when regione eliminates by_name candidate
+            sr_lig = await repo.resolve_by_name_and_region("San Remo", "Liguria")
+            assert sr_lig is not None
+            assert sr_lig.codice_istat == "008055"
+
+            sv_lom = await repo.resolve_by_name_and_region("San Vito di Cadore", "Lombardia")
+            assert sv_lom is not None
+            assert sv_lom.codice_istat == "015099"

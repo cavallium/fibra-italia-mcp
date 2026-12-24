@@ -1153,10 +1153,10 @@ async def test_agcom_stage2_variants_and_stage3_base_number_retry(tmp_path: Path
 
 def test_agcom_sigla_parsing_sardegna_guard_and_numeric_helpers() -> None:
     """R2B-6, R2B-13, R2B-14: sigla extraction, Sardegna prov guard, number parsers."""
+    from fibra_italia_mcp.normalization import parse_italian_int
     from fibra_italia_mcp.sources.agcom import (
         _candidate_matches_municipality,
         _extract_sigla_from_text,
-        _parse_italian_int,
         _parse_optional_float,
         _select_stage1_municipality,
     )
@@ -1201,10 +1201,10 @@ def test_agcom_sigla_parsing_sardegna_guard_and_numeric_helpers() -> None:
     )
 
     # R2B-13: number parsing edge cases
-    assert _parse_italian_int("0.123") == 0
-    assert _parse_italian_int("1.234") == 1234
-    assert _parse_italian_int("NaN") is None
-    assert _parse_italian_int("inf") is None
+    assert parse_italian_int("0.123") == 0
+    assert parse_italian_int("1.234") == 1234
+    assert parse_italian_int("NaN") is None
+    assert parse_italian_int("inf") is None
     assert _parse_optional_float("NaN") is None
     assert _parse_optional_float("inf") is None
     assert _parse_optional_float("9.188") == pytest.approx(9.188)
@@ -1724,15 +1724,15 @@ def test_r4b2_r4b4_r4b9_agcom_strict_civic_corrupt_meta_and_absent_tech_values()
         empty_cand, "Via Torino", "VIA TORINO", CivicKey("2"), MILANO_REF
     )
 
-    # R4B-4: corrupt JSON or non-dict #AGCOM_META: strips header line so CSV body still parses
+    # R4B-4 & R5B-12: corrupt JSON or non-dict #AGCOM_META: strips header & returns {} (not None)
     corrupt_bundle = b"#AGCOM_META:{not-valid-json\n" + SAMPLE_AGCOM_CSV.encode("utf-8")
     meta1, body1 = _unpack_agcom_csv_bundle(corrupt_bundle)
-    assert meta1 is None
+    assert meta1 == {}
     assert body1 == SAMPLE_AGCOM_CSV.encode("utf-8")
 
     nondict_bundle = b'#AGCOM_META:["list",1]\n' + SAMPLE_AGCOM_CSV.encode("utf-8")
     meta2, body2 = _unpack_agcom_csv_bundle(nondict_bundle)
-    assert meta2 is None
+    assert meta2 == {}
     assert body2 == SAMPLE_AGCOM_CSV.encode("utf-8")
 
     # R4B-9: _clean_dash rejects bools; _clean_tech_best rejects bool/0/0.0/no/assente
@@ -1936,3 +1936,207 @@ async def test_r4b9_r4b13_r4c2_r4c3_r4b8_agcom_absent_tech_scoring_guards_and_sa
     assert e_asyncio_to.status == "error"
     assert e_asyncio_to.error is not None
     assert "timed out" in e_asyncio_to.error.lower()
+
+
+def test_r5b5_r5b6_r5c1_r5c5_agcom_cleaners_stage2_comma_filter_and_exports() -> None:
+    """R5B-5, R5B-6, R5C-1, R5C-5: strict scalar cleaners, stage2 comma filter, exports/cleanup."""
+    from fibra_italia_mcp.sources import agcom as agcom_mod
+    from fibra_italia_mcp.sources.agcom import (
+        _candidate_matches_municipality,
+        _clean_dash,
+        _clean_place_name,
+        _clean_subregion_name,
+        _clean_tech_best,
+        _extract_street_from_stage2,
+    )
+
+    # R5C-1 & R5C-5
+    assert "AGCOM_MAX_DISCOVERY_PAGES" in agcom_mod.__all__
+    assert not hasattr(agcom_mod, "_parse_italian_pct")
+    assert not hasattr(agcom_mod, "_parse_italian_int")
+
+    # R5B-5: reject bool/dict/list/NaN/inf in _clean_dash and _clean_place_name
+    for invalid in (True, False, {}, {"a": 1}, [], [1], float("nan"), float("inf"), float("-inf")):
+        assert _clean_dash(invalid) is None
+        assert _clean_place_name(invalid) is None
+
+    # R5B-5: _clean_place_name rejects null/n/a/na case-insensitively while preserving "None" (TO)
+    for sentinel in ("null", "NULL", "n/a", "N/A", "na", "NA", "-", "--"):
+        assert _clean_place_name(sentinel) is None
+    assert _clean_place_name("None") == "None"
+    assert _clean_place_name("none") == "none"
+
+    # CR-1: _clean_subregion_name preserves exact uppercase Napoli sigla "NA" while rejecting
+    # lowercase/placeholder sentinels; _candidate_matches_municipality checks Napoli vs Milano
+    assert _clean_subregion_name("NA") == "NA"
+    assert _clean_subregion_name(" NA ") == "NA"
+    assert _clean_subregion_name("na") is None
+    assert _clean_subregion_name("N/A") is None
+    napoli_ref = make_municipality(
+        codice_istat="063049",
+        comune="Napoli",
+        provincia="Napoli",
+        sigla_provincia="NA",
+        regione="Campania",
+        codice_regione="15",
+        codice_catastale="F839",
+    )
+    napoli_cand: dict[str, object] = {
+        "address": "Napoli (NA), VIA TOLEDO, 10",
+        "attributes": {"City": "Napoli", "Subregion": "NA"},
+    }
+    assert _candidate_matches_municipality(napoli_cand, napoli_ref)
+    assert not _candidate_matches_municipality(napoli_cand, MILANO_REF)
+    # Also ensure Subregion="NA" actively rejects a same-city Milano candidate (not dropped as None)
+    assert not _candidate_matches_municipality(
+        {
+            "address": "Milano, VIA TORINO, 2",
+            "attributes": {"City": "Milano", "Subregion": "NA"},
+        },
+        MILANO_REF,
+    )
+
+    # R5B-5: _clean_tech_best rejects na/false/zero-valued numbers & non-finite/containers
+    for absent in (
+        "na",
+        "NA",
+        "false",
+        "FALSE",
+        "0",
+        "0.0",
+        "0,0",
+        "0.00",
+        "-0.0",
+        "00",
+        0,
+        0.0,
+        float("nan"),
+        float("inf"),
+        {},
+        [],
+    ):
+        assert _clean_tech_best(absent) is None
+    assert _clean_tech_best("300 - 10 Giga [FTTH]") == "300 - 10 Giga [FTTH]"
+    assert _clean_tech_best("1000") == "1000"
+
+    # R5B-6 & R5D-9: _extract_street_from_stage2 filters muni/sigla/CAP when ',' in remainder
+    assert (
+        _extract_street_from_stage2("Milano, VIA TORINO, 20123, MI", "Milano", MILANO_REF)
+        == "VIA TORINO"
+    )
+    assert (
+        _extract_street_from_stage2(
+            "Milano (MI), VIA TORINO, Milano, 20123", "Milano (MI)", MILANO_REF
+        )
+        == "VIA TORINO"
+    )
+    assert _extract_street_from_stage2("Milano, Milano, MI", "Milano", MILANO_REF) == "Milano, MI"
+    assert (
+        _extract_street_from_stage2("VIA TORINO, 20123, Milano (MI)", "Other", MILANO_REF)
+        == "VIA TORINO"
+    )
+
+
+async def test_r5b7_r5b12_agcom_sequential_fallbacks_and_corrupt_bundle_no_legacy_meta(
+    tmp_path: Path,
+) -> None:
+    """R5B-7 & R5B-12: sequential grid_id/address fallbacks; corrupt bundle ignores legacy meta."""
+    from fibra_italia_mcp.sources.agcom import (
+        _candidate_matches_municipality,
+        _candidate_matches_street_and_civic,
+    )
+
+    # R5B-7: placeholder/bool/empty-HTML address does NOT short-circuit valid Match_addr
+    for bad_addr in ("-", "N/A", "   ", True, "<br>Affidabilita 100"):
+        cand: dict[str, object] = {
+            "address": bad_addr,
+            "attributes": {"Match_addr": "Milano (MI), VIA TORINO, 2, 20123, MI"},
+        }
+        assert _candidate_matches_municipality(cand, MILANO_REF)
+        assert _candidate_matches_street_and_civic(
+            cand, "Via Torino", "VIA TORINO", CivicKey("2"), MILANO_REF
+        )
+
+    # R5B-7: placeholder/unsafe/bool grid_id does NOT short-circuit valid fallback grid_id
+    with respx.mock(assert_all_called=True) as mock:
+        mock.post(AGCOM_SUGGEST_URL).mock(
+            side_effect=[
+                httpx.Response(
+                    200, json={"suggestions": [{"text": "Milano (MI)", "magicKey": "M"}]}
+                ),
+                httpx.Response(
+                    200,
+                    json={"suggestions": [{"text": "Milano (MI), VIA TORINO", "magicKey": "S"}]},
+                ),
+                httpx.Response(
+                    200,
+                    json={"suggestions": [{"text": "Milano (MI), VIA TORINO, 2", "magicKey": "C"}]},
+                ),
+            ]
+        )
+        mock.post(AGCOM_FIND_CANDIDATES_URL).mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "candidates": [
+                        {
+                            "address": "-",
+                            "score": 100,
+                            "location": {"x": 9.1885, "y": 45.4637},
+                            "attributes": {
+                                "Match_addr": "Milano (MI), VIA TORINO, 2, 20123, MI",
+                                "City": "Milano",
+                                "Subregion": "MI",
+                                "AgcomIds": {"gridid_20m": "../bad'grid"},
+                                "Identificativo cella 20 metri": "N/A",
+                                "key_str_grid_20": "VALID_FALLBACK_GRID",
+                            },
+                        }
+                    ]
+                },
+            )
+        )
+        grid_where_seen: list[str] = []
+
+        def _grid_handler(request: httpx.Request) -> httpx.Response:
+            grid_where_seen.append(str(request.url.params.get("where", "")))
+            return httpx.Response(
+                200,
+                json={
+                    "features": [
+                        {
+                            "attributes": {
+                                "key_str_grid_20": "VALID_FALLBACK_GRID",
+                                "ftth_best": "300 - 10 Giga [FTTH]",
+                                "infrastruttura_ftthb_all": "Open Fiber",
+                            }
+                        }
+                    ]
+                },
+            )
+
+        mock.get(AGCOM_GRID20_QUERY_URL).mock(side_effect=_grid_handler)
+        async with create_stateless_client() as client:
+            agcom = AgcomClient(client, DiskCache(tmp_path / "grid"))
+            res = await agcom.check_address(MILANO_REF, "Via Torino", CivicKey("2"))
+
+    assert grid_where_seen == ["key_str_grid_20='VALID_FALLBACK_GRID'"]
+    assert res.status == "ok"
+    assert res.grid_20m_id == "VALID_FALLBACK_GRID"
+
+    # R5B-12: corrupt #AGCOM_META: bundle must NOT fall back to outdated legacy sidecar meta
+    cache = DiskCache(tmp_path / "meta")
+    cache.put(
+        "agcom_reportistica_comuni_meta.json",
+        json.dumps({"title": "Reportistica 200101 Comuni", "data_date": "2020-01-01"}).encode(),
+    )
+    cache.put(
+        "agcom_reportistica_comuni.csv",
+        b"#AGCOM_META:{corrupt-json\n" + SAMPLE_AGCOM_CSV.encode("utf-8"),
+    )
+    async with create_stateless_client() as client:
+        agcom_meta = AgcomClient(client, cache)
+        stats = await agcom_meta.get_municipality_stats(MILANO_REF)
+    assert stats.status == "ok"
+    assert stats.data_date is None
+    assert stats.dataset_title is None

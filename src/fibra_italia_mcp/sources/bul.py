@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import math
 import re
 import time
 from collections import OrderedDict
@@ -38,14 +39,18 @@ _RESOLVED_CITY_IDS_MAXSIZE: int = 512
 _PLACEHOLDER_SENTINELS: frozenset[str] = frozenset(
     {"-", "--", "\u2014", "\u2013", "n/a", "na", "null", "none"}
 )
-_NAME_PLACEHOLDER_SENTINELS: frozenset[str] = frozenset({"-", "--", "\u2014", "\u2013"})
+_NAME_PLACEHOLDER_SENTINELS: frozenset[str] = frozenset(
+    {"-", "--", "\u2014", "\u2013", "n/a", "na", "null"}
+)
 _SAFE_BUL_ID_RE = re.compile(r"^[A-Za-z0-9_-]+$")
 _STATUS_KEYS: tuple[str, ...] = ("status", "stato", "state", "label", "value", "name")
 
 
 def _clean_str(value: Any) -> str | None:
-    """Extract a non-empty stripped string only from scalar non-bool non-sentinel values."""
+    """Extract a non-empty stripped string only from finite scalar non-bool non-sentinel values."""
     if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, float) and not math.isfinite(value):
         return None
     if not isinstance(value, (str, int, float)):
         return None
@@ -59,10 +64,12 @@ def _clean_name_str(value: Any) -> str | None:
     """Extract a place name (accepting real municipality names like 'None', TO)."""
     if value is None or isinstance(value, bool):
         return None
+    if isinstance(value, float) and not math.isfinite(value):
+        return None
     if not isinstance(value, (str, int, float)):
         return None
     s = str(value).strip()
-    if not s or s in _NAME_PLACEHOLDER_SENTINELS:
+    if not s or s.lower() in _NAME_PLACEHOLDER_SENTINELS:
         return None
     return s
 
@@ -72,14 +79,23 @@ def _clean_bul_id(value: Any) -> str | None:
     if value is None or isinstance(value, bool):
         return None
     if isinstance(value, float):
-        if not value.is_integer():
+        if not math.isfinite(value) or not value.is_integer() or value < 0:
             return None
         s = str(int(value))
-    elif isinstance(value, (int, str)):
-        s = str(value).strip()
+    elif isinstance(value, int):
+        if value < 0:
+            return None
+        s = str(value)
+    elif isinstance(value, str):
+        s = value.strip()
     else:
         return None
-    if not s or not _SAFE_BUL_ID_RE.fullmatch(s):
+    if (
+        not s
+        or s.startswith("-")
+        or s.lower() in _PLACEHOLDER_SENTINELS
+        or not _SAFE_BUL_ID_RE.fullmatch(s)
+    ):
         return None
     return s
 
