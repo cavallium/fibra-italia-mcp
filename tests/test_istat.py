@@ -1,0 +1,486 @@
+"""Unit tests for the ISTAT municipality repository adapter."""
+
+from __future__ import annotations
+
+import io
+import os
+import struct
+import zipfile
+from pathlib import Path
+
+import httpx
+import openpyxl
+import pytest
+import respx
+from openpyxl.cell.rich_text import CellRichText, TextBlock
+from openpyxl.cell.text import InlineFont
+
+from fibra_italia_mcp.cache import DiskCache
+from fibra_italia_mcp.sources import create_stateless_client
+from fibra_italia_mcp.sources.istat import (
+    ISTAT_XLSX_URL,
+    MAX_XLSX_MEMBERS,
+    MAX_XLSX_UNCOMPRESSED_BYTES,
+    IstatRepository,
+    ZipBombError,
+    validate_xlsx_zip_bytes,
+)
+
+ISTAT_HEADERS = [
+    "Codice Regione",
+    "Codice dell'Unità territoriale sovracomunale (valida a fini statistici)",
+    "Codice Provincia (Storico)(1)",
+    "Progressivo del Comune (2)",
+    "Codice Comune formato alfanumerico",
+    "Denominazione (Italiana e straniera)",
+    "Denominazione in italiano",
+    "Denominazione altra lingua",
+    "Codice Ripartizione Geografica",
+    "Ripartizione geografica",
+    "Denominazione Regione",
+    "Denominazione dell'Unità territoriale sovracomunale\n(valida a fini statistici)",
+    "Tipologia di Unità territoriale sovracomunale",
+    "Flag Comune capoluogo di provincia/città metropolitana/libero consorzio",
+    "Sigla automobilistica",
+    "Codice Comune formato numerico",
+    "Codice Catastale del comune",
+]
+
+
+def _build_istat_xlsx(
+    rows: list[list[object]],
+    *,
+    headers: list[str] | None = None,
+    rich_text_cells: dict[tuple[int, int], CellRichText] | None = None,
+) -> bytes:
+    """Create a realistic synthetic ISTAT Elenco-comuni-italiani.xlsx in memory."""
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    assert ws is not None
+    ws.append(headers if headers is not None else ISTAT_HEADERS)
+    for row in rows:
+        ws.append(row)
+    if rich_text_cells:
+        for (r_idx, c_idx), rt_val in rich_text_cells.items():
+            ws.cell(row=r_idx, column=c_idx, value=rt_val)
+    buf = io.BytesIO()
+    wb.save(buf)
+    wb.close()
+    return buf.getvalue()
+
+
+def _sample_rows() -> list[list[object]]:
+    return [
+        # Milano (numeric int code -> zfill(6) -> "015146")
+        [
+            3,
+            215,
+            15,
+            146,
+            15146,
+            "Milano",
+            "Milano",
+            None,
+            1,
+            "Nord-ovest",
+            "Lombardia",
+            "Milano",
+            3,
+            1,
+            "MI",
+            15146,
+            "F205",
+        ],
+        # Torino (4-digit unpadded code -> "001272")
+        [
+            "01",
+            "201",
+            "001",
+            "272",
+            "1272",
+            "Torino",
+            "Torino",
+            None,
+            1,
+            "Nord-ovest",
+            "Piemonte",
+            "Torino",
+            3,
+            1,
+            "TO",
+            1272,
+            "L219",
+        ],
+        # Castro (BG) - homonym 1
+        [
+            "03",
+            "016",
+            "016",
+            "065",
+            "016065",
+            "Castro",
+            "Castro",
+            None,
+            1,
+            "Nord-ovest",
+            "Lombardia",
+            "Bergamo",
+            1,
+            0,
+            "BG",
+            16065,
+            "C337",
+        ],
+        # Castro (LE) - homonym 2
+        [
+            "16",
+            "075",
+            "075",
+            "096",
+            "075096",
+            "Castro",
+            "Castro",
+            None,
+            4,
+            "Sud",
+            "Puglia",
+            "Lecce",
+            1,
+            0,
+            "LE",
+            75096,
+            "M261",
+        ],
+        # Bolzano/Bozen - bilingual
+        [
+            "04",
+            "021",
+            "021",
+            "008",
+            "021008",
+            "Bolzano/Bozen",
+            "Bolzano",
+            "Bozen",
+            2,
+            "Nord-est",
+            "Trentino-Alto Adige/Südtirol",
+            "Bolzano/Bozen",
+            2,
+            1,
+            "BZ",
+            21008,
+            "A952",
+        ],
+        # Olbia - 2026 Sardegna province code 113 (OT)
+        [
+            "20",
+            "113",
+            "113",
+            "017",
+            "113017",
+            "Olbia",
+            "Olbia",
+            None,
+            5,
+            "Isole",
+            "Sardegna",
+            "Gallura Nord-Est Sardegna",
+            1,
+            1,
+            "OT",
+            113017,
+            "G015",
+        ],
+        # Empty / blank row that should be skipped gracefully
+        [None] * 17,
+    ]
+
+
+def _make_zip_bytes(entries: dict[str, bytes]) -> bytes:
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, mode="w", compression=zipfile.ZIP_DEFLATED) as zf:
+        for name, content in entries.items():
+            zf.writestr(name, content)
+    return buf.getvalue()
+
+
+def test_zip_bomb_rejects_excessive_uncompressed_size() -> None:
+    # Highly compressible zeroes exceed 25 MB uncompressed while staying tiny compressed
+    oversized = b"\x00" * (MAX_XLSX_UNCOMPRESSED_BYTES + 1024)
+    payload = _make_zip_bytes({"xl/worksheets/sheet1.xml": oversized})
+    assert len(payload) < 512 * 1024  # tiny compressed zip bomb
+
+    with pytest.raises(ZipBombError, match="uncompressed"):
+        validate_xlsx_zip_bytes(payload)
+
+
+def test_zip_bomb_rejects_excessive_member_count() -> None:
+    entries = {f"xl/entry_{i}.xml": b"<a/>" for i in range(MAX_XLSX_MEMBERS + 1)}
+    payload = _make_zip_bytes(entries)
+
+    with pytest.raises(ZipBombError, match="member"):
+        validate_xlsx_zip_bytes(payload)
+
+
+async def test_istat_repository_rejects_zip_bomb_during_load(tmp_path: Path) -> None:
+    oversized = b"\x00" * (MAX_XLSX_UNCOMPRESSED_BYTES + 1024)
+    bomb_bytes = _make_zip_bytes({"xl/worksheets/sheet1.xml": oversized})
+
+    with respx.mock(assert_all_called=True) as mock:
+        mock.get(ISTAT_XLSX_URL).mock(return_value=httpx.Response(200, content=bomb_bytes))
+        async with create_stateless_client() as client:
+            repo = IstatRepository(client, DiskCache(tmp_path))
+            with pytest.raises(ZipBombError):
+                await repo.resolve_municipality("Milano")
+
+
+async def test_istat_loads_xlsx_with_empty_cells_rich_text_and_zfill6(tmp_path: Path) -> None:
+    rich_milano = CellRichText(
+        TextBlock(InlineFont(b=True), "Mil"),
+        TextBlock(InlineFont(i=True), "ano"),
+    )
+    xlsx_bytes = _build_istat_xlsx(
+        _sample_rows(),
+        rich_text_cells={(2, 7): rich_milano},  # Row 2, Col 7 = "Denominazione in italiano"
+    )
+
+    with respx.mock(assert_all_called=True) as mock:
+        mock.get(ISTAT_XLSX_URL).mock(return_value=httpx.Response(200, content=xlsx_bytes))
+        async with create_stateless_client() as client:
+            repo = IstatRepository(client, DiskCache(tmp_path))
+
+            milano, cands, caveats = await repo.resolve_municipality("Milano")
+            assert milano is not None
+            assert cands == []
+            assert caveats == []
+            assert milano.codice_istat == "015146"
+            assert milano.pro_com_unpadded == "15146"
+            assert milano.sigla_provincia == "MI"
+            assert milano.codice_catastale == "F205"
+            assert milano.codice_regione == "03"
+
+            # 4-digit ISTAT code zero-padded to 6 digits
+            torino, cands_to, _ = await repo.resolve_municipality("1272")
+            assert torino is not None
+            assert cands_to == []
+            assert torino.codice_istat == "001272"
+            assert torino.comune == "Torino"
+
+            # 5-digit ISTAT lookup
+            milano_5, _, _ = await repo.resolve_municipality("15146")
+            assert milano_5 is not None
+            assert milano_5.codice_istat == "015146"
+
+            # 4-char cadastral lookup (case-insensitive)
+            olbia_cat, _, _ = await repo.resolve_municipality("g015")
+            assert olbia_cat is not None
+            assert olbia_cat.codice_istat == "113017"
+            assert olbia_cat.sigla_provincia == "OT"
+
+
+async def test_istat_homonym_disambiguation_and_provincia_filter(tmp_path: Path) -> None:
+    xlsx_bytes = _build_istat_xlsx(_sample_rows())
+    with respx.mock(assert_all_called=True) as mock:
+        mock.get(ISTAT_XLSX_URL).mock(return_value=httpx.Response(200, content=xlsx_bytes))
+        async with create_stateless_client() as client:
+            repo = IstatRepository(client, DiskCache(tmp_path))
+
+            # Ambiguous homonym must never silently pick one
+            ref, cands, _ = await repo.resolve_municipality("Castro")
+            assert ref is None
+            assert len(cands) == 2
+            sigle = {c.sigla_provincia for c in cands}
+            assert sigle == {"BG", "LE"}
+
+            # Disambiguated by 2-letter sigla
+            bg_ref, bg_cands, _ = await repo.resolve_municipality("Castro", provincia="BG")
+            assert bg_ref is not None
+            assert bg_cands == []
+            assert bg_ref.codice_istat == "016065"
+
+            # Disambiguated by full province name
+            le_ref, le_cands, _ = await repo.resolve_municipality("Castro", provincia="Lecce")
+            assert le_ref is not None
+            assert le_cands == []
+            assert le_ref.codice_istat == "075096"
+
+
+async def test_istat_bilingual_fallback_and_sardegna_sigla_fallback(tmp_path: Path) -> None:
+    xlsx_bytes = _build_istat_xlsx(_sample_rows())
+    with respx.mock(assert_all_called=True) as mock:
+        mock.get(ISTAT_XLSX_URL).mock(return_value=httpx.Response(200, content=xlsx_bytes))
+        async with create_stateless_client() as client:
+            repo = IstatRepository(client, DiskCache(tmp_path))
+
+            # Bilingual full name fallback
+            bz, _, _ = await repo.resolve_municipality("Bolzano/Bozen")
+            assert bz is not None
+            assert bz.codice_istat == "021008"
+
+            # 2026 Sardegna municipality queried with pre-2026 sigla "SS"
+            olbia, cands, caveats = await repo.resolve_municipality("Olbia", provincia="SS")
+            assert olbia is not None
+            assert cands == []
+            assert olbia.codice_istat == "113017"
+            assert olbia.sigla_provincia == "OT"
+            assert any("Sardegna" in c for c in caveats)
+
+            # Wrong non-Sardegna provincia must NOT match via Sardegna fallback
+            wrong, _, _ = await repo.resolve_municipality("Olbia", provincia="MI")
+            assert wrong is None
+
+            # Reverse helper by name + region
+            by_reg = await repo.resolve_by_name_and_region("Olbia", "Sardegna")
+            assert by_reg is not None
+            assert by_reg.codice_istat == "113017"
+
+
+async def test_istat_missing_required_headers_raises_value_error(tmp_path: Path) -> None:
+    bad_xlsx = _build_istat_xlsx(
+        [["015146", "Milano"]],
+        headers=["Codice Comune formato alfanumerico", "Denominazione in italiano"],
+    )
+    with respx.mock(assert_all_called=True) as mock:
+        mock.get(ISTAT_XLSX_URL).mock(return_value=httpx.Response(200, content=bad_xlsx))
+        async with create_stateless_client() as client:
+            repo = IstatRepository(client, DiskCache(tmp_path))
+            with pytest.raises(ValueError, match="Missing required ISTAT"):
+                await repo.resolve_municipality("Milano")
+
+
+async def test_istat_frazione_not_found_returns_caveat_and_stale_if_error(tmp_path: Path) -> None:
+    xlsx_bytes = _build_istat_xlsx(_sample_rows())
+    cache = DiskCache(tmp_path)
+    path = cache.put("istat_elenco_comuni.xlsx", xlsx_bytes)
+    # Age cache entry beyond 7d TTL to trigger stale-if-error
+    old_mtime = os.path.getmtime(path) - (8 * 24 * 3600)
+    os.utime(path, (old_mtime, old_mtime))
+
+    with respx.mock(assert_all_called=True) as mock:
+        mock.get(ISTAT_XLSX_URL).mock(return_value=httpx.Response(503))
+        async with create_stateless_client() as client:
+            repo = IstatRepository(client, cache)
+            ref, cands, caveats = await repo.resolve_municipality("Mestre")
+            assert ref is None
+            assert cands == []
+            assert any("stale" in c.lower() for c in caveats)
+            assert any("frazione" in c.lower() for c in caveats)
+
+
+def _spoof_zip_file_size(zip_bytes: bytes, declared_size: int) -> bytes:
+    """Patch local file header and central directory uncompressed_size fields."""
+    patched = bytearray(zip_bytes)
+    size_le = struct.pack("<I", declared_size)
+
+    # Patch Local File Header (PK\x03\x04): uncompressed_size at offset +22..+26
+    lfh_idx = patched.find(b"PK\x03\x04")
+    assert lfh_idx != -1
+    patched[lfh_idx + 22 : lfh_idx + 26] = size_le
+
+    # Patch Central Directory Header (PK\x01\x02): uncompressed_size at offset +24..+28
+    cdh_idx = patched.find(b"PK\x01\x02")
+    assert cdh_idx != -1
+    patched[cdh_idx + 24 : cdh_idx + 28] = size_le
+
+    return bytes(patched)
+
+
+def test_zip_bomb_rejects_spoofed_central_directory_file_size() -> None:
+    """CR-8: streaming validation rejects ZIP archives with spoofed file_size headers."""
+    limit = 256 * 1024  # 256 KB
+    oversized = b"\x00" * (limit * 4)  # 1 MB actual uncompressed payload
+    raw_zip = _make_zip_bytes({"xl/worksheets/sheet1.xml": oversized})
+    spoofed_zip = _spoof_zip_file_size(raw_zip, declared_size=16)
+
+    # Sanity check: central directory claims only 16 bytes
+    with zipfile.ZipFile(io.BytesIO(spoofed_zip)) as zf:
+        assert zf.infolist()[0].file_size == 16
+
+    # Python 3.13+ ZipExtFile truncates at declared file_size and raises BadZipFile (ValueError);
+    # older Python 3.10-3.12 streams past declared file_size and trips ZipBombError directly.
+    with pytest.raises((ZipBombError, ValueError)):
+        validate_xlsx_zip_bytes(spoofed_zip, max_uncompressed_bytes=limit)
+
+
+def test_zip_bomb_streaming_guard_raises_zip_bomb_error_when_stream_exceeds_limit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """CR-8: streaming 64 KB chunk counter raises ZipBombError when member exceeds limit."""
+    limit = 128 * 1024  # 128 KB
+    oversized = b"\x00" * (limit * 4)  # 512 KB actual uncompressed payload
+    raw_zip = _make_zip_bytes({"xl/worksheets/sheet1.xml": oversized})
+
+    orig_infolist = zipfile.ZipFile.infolist
+    orig_open = zipfile.ZipFile.open
+    real_sizes: dict[str, int] = {}
+
+    def _spoofed_infolist(self: zipfile.ZipFile) -> list[zipfile.ZipInfo]:
+        infos = orig_infolist(self)
+        for info in infos:
+            real_sizes[info.filename] = info.file_size
+            info.file_size = 16  # spoof central directory header below limit
+        return infos
+
+    def _unbounded_open(
+        self: zipfile.ZipFile,
+        name: str | zipfile.ZipInfo,
+        mode: str = "r",
+        pwd: bytes | None = None,
+    ) -> object:
+        if isinstance(name, zipfile.ZipInfo) and name.filename in real_sizes:
+            name.file_size = real_sizes[name.filename]
+        return orig_open(self, name, mode=mode, pwd=pwd)
+
+    monkeypatch.setattr(zipfile.ZipFile, "infolist", _spoofed_infolist)
+    monkeypatch.setattr(zipfile.ZipFile, "open", _unbounded_open)
+
+    with pytest.raises(ZipBombError, match="actual decompressed size"):
+        validate_xlsx_zip_bytes(raw_zip, max_uncompressed_bytes=limit)
+
+
+async def test_istat_invalid_payload_does_not_poison_cache_and_uses_stale_if_error(
+    tmp_path: Path,
+) -> None:
+    """CR-2: corrupt/HTML/zip-bomb responses must not overwrite disk cache & use stale fallback."""
+    valid_xlsx = _build_istat_xlsx(_sample_rows())
+    cache = DiskCache(tmp_path)
+    path = cache.put("istat_elenco_comuni.xlsx", valid_xlsx)
+    old_mtime = os.path.getmtime(path) - (8 * 24 * 3600)
+    os.utime(path, (old_mtime, old_mtime))
+
+    oversized = b"\x00" * (MAX_XLSX_UNCOMPRESSED_BYTES + 1024)
+    bomb_bytes = _make_zip_bytes({"xl/worksheets/sheet1.xml": oversized})
+
+    with respx.mock(assert_all_called=True) as mock:
+        mock.get(ISTAT_XLSX_URL).mock(
+            side_effect=[
+                httpx.Response(200, content=b"<html>502 Bad Gateway</html>"),
+                httpx.Response(200, content=bomb_bytes),
+            ]
+        )
+        async with create_stateless_client() as client:
+            repo = IstatRepository(client, cache)
+            ref1, _, caveats1 = await repo.resolve_municipality("Milano")
+            assert ref1 is not None
+            assert ref1.codice_istat == "015146"
+            assert any("stale" in c.lower() for c in caveats1)
+            # Disk cache must still hold the original valid XLSX bytes
+            assert path.read_bytes() == valid_xlsx
+
+            ref2, _, caveats2 = await repo.resolve_municipality("Torino")
+            assert ref2 is not None
+            assert ref2.codice_istat == "001272"
+            assert any("stale" in c.lower() for c in caveats2)
+            assert path.read_bytes() == valid_xlsx
+
+    # Cold cache must not persist corrupt response
+    cold_cache = DiskCache(tmp_path / "cold")
+    with respx.mock(assert_all_called=True) as mock:
+        mock.get(ISTAT_XLSX_URL).mock(
+            return_value=httpx.Response(200, content=b"<html>error</html>")
+        )
+        async with create_stateless_client() as client:
+            repo = IstatRepository(client, cold_cache)
+            with pytest.raises(ValueError):
+                await repo.resolve_municipality("Milano")
+    assert cold_cache.get("istat_elenco_comuni.xlsx", 3600) is None

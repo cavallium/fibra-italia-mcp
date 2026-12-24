@@ -1,0 +1,1112 @@
+"""Unit tests for the Aruba Connectivity live commercial civic adapter."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from typing import Any
+
+import httpx
+import pytest
+import respx
+
+from fibra_italia_mcp.cache import TTLLRUCache
+from fibra_italia_mcp.models import CivicSourceResult, MunicipalityRef
+from fibra_italia_mcp.normalization import CivicKey
+from fibra_italia_mcp.sources.aruba import (
+    ARUBA_API_BASE,
+    ARUBA_INIT_URL,
+    ArubaClient,
+)
+
+MILANO = MunicipalityRef(
+    codice_istat="015146",
+    comune="Milano",
+    provincia="Milano",
+    sigla_provincia="MI",
+    regione="Lombardia",
+    codice_regione="03",
+    codice_catastale="F205",
+)
+
+ROMA = MunicipalityRef(
+    codice_istat="058091",
+    comune="Roma",
+    provincia="Roma",
+    sigla_provincia="RM",
+    regione="Lazio",
+    codice_regione="12",
+    codice_catastale="H501",
+)
+
+ZOGNO = MunicipalityRef(
+    codice_istat="016246",
+    comune="Zogno",
+    provincia="Bergamo",
+    sigla_provincia="BG",
+    regione="Lombardia",
+    codice_regione="03",
+    codice_catastale="M184",
+)
+
+OLBIA_2026 = MunicipalityRef(
+    codice_istat="113017",
+    comune="Olbia",
+    provincia="Gallura Nord-Est Sardegna",
+    sigla_provincia="OT",
+    regione="Sardegna",
+    codice_regione="20",
+    codice_catastale="G015",
+)
+
+CASTRO_BG = MunicipalityRef(
+    codice_istat="016065",
+    comune="Castro",
+    provincia="Bergamo",
+    sigla_provincia="BG",
+    regione="Lombardia",
+    codice_regione="03",
+    codice_catastale="C337",
+)
+
+
+def _mock_5step_aruba(
+    router: respx.MockRouter,
+    *,
+    cities: list[dict[str, Any]],
+    addresses: list[dict[str, Any]],
+    house_numbers: list[dict[str, Any]],
+    availability: dict[str, Any],
+    catalog: dict[str, Any] | None = None,
+    session_cookie: str = "sess_abc123",
+) -> None:
+    router.get(ARUBA_INIT_URL).mock(
+        return_value=httpx.Response(
+            200,
+            text="<html>Aruba Connectivity</html>",
+            headers={"Set-Cookie": f"cookiesession1={session_cookie}; Path=/"},
+        )
+    )
+    router.get(f"{ARUBA_API_BASE}/GetCities").mock(
+        return_value=httpx.Response(200, json=cities)
+    )
+    router.get(f"{ARUBA_API_BASE}/GetAddresses").mock(
+        return_value=httpx.Response(200, json=addresses)
+    )
+    router.get(f"{ARUBA_API_BASE}/GetHouseNumbers").mock(
+        return_value=httpx.Response(200, json=house_numbers)
+    )
+    router.post(f"{ARUBA_API_BASE}/GetAddressNumberAvailability").mock(
+        return_value=httpx.Response(200, json=availability)
+    )
+    if catalog is not None:
+        router.post(f"{ARUBA_API_BASE}/GetCatalog").mock(
+            return_value=httpx.Response(200, json=catalog)
+        )
+
+
+class TestArubaFiveStepFlow:
+    @respx.mock
+    async def test_of_ftth_ab_xgspon_10g(self) -> None:
+        _mock_5step_aruba(
+            respx,
+            cities=[
+                {
+                    "CityCode": "15146",
+                    "CityName": "MILANO",
+                    "CityNameDisplay": "MILANO (MI)",
+                }
+            ],
+            addresses=[
+                {
+                    "AddressCode": "ADDR_MI_TORINO",
+                    "AddressName": "VIA TORINO",
+                    "Descriptor": "STREET_DESC_TORINO",
+                }
+            ],
+            house_numbers=[
+                {
+                    "HouseNumberCode": "380100004404475",
+                    "HouseNumberName": "2",
+                    "IsExactMatch": True,
+                    "IsRealAddress": True,
+                    "Descriptor": "NUM_DESC_2",
+                },
+                {
+                    "HouseNumberCode": "380100004404476",
+                    "HouseNumberName": "2/A",
+                    "IsExactMatch": False,
+                    "IsRealAddress": True,
+                    "Descriptor": "NUM_DESC_2A",
+                },
+            ],
+            availability={
+                "IsAvailable": True,
+                "TechnologyCode": "FTTH",
+                "AddressData": "ENC_ADDR_DATA_MI",
+                "IsOnPianetaFibra": False,
+            },
+            catalog={
+                "PlanConfigurations": [
+                    {
+                        "FiberService": {
+                            "AvailabilityAreaCode": "AB",
+                            "ProviderCode": "OF",
+                            "TechnologyCode": "FTTH",
+                            "TechnologyVariantCode": "OF_FTTH_AB_XGSPON",
+                            "ClusterTechnologyVariantCode": "OF_FTTH_XGSPON",
+                            "SpeedSpecification": {
+                                "MaxStandardDownload": 2500,
+                                "MaxStandardUpload": 1000,
+                                "MaxOptionalDownload": 10000,
+                                "EstimatedDownload": None,
+                                "EstimatedUpload": None,
+                            },
+                        },
+                        "AvailableAddons": [
+                            {"Code": "FIBER_ADDON_DOWNLOAD10G_UP2500"},
+                        ],
+                    }
+                ]
+            },
+        )
+
+        client = ArubaClient()
+        result = await client.check_address(MILANO, "Via Torino", "2")
+
+        assert isinstance(result, CivicSourceResult)
+        assert result.source == "aruba_live"
+        assert result.source_kind == "live_commercial"
+        assert result.status == "ok"
+        assert result.ftth_status == "available"
+        assert result.best_technology == "FTTH"
+        assert result.wholesalers == ["Open Fiber"]
+        assert result.max_download_mbps == 10000.0
+        assert result.max_upload_mbps == 2500.0
+        assert result.egon_id == "380100004404475"
+        assert result.details["provider_code"] == "OF"
+        assert result.details["technology_variant_code"] == "OF_FTTH_AB_XGSPON"
+        assert result.details["availability_area_code"] == "AB"
+
+        # Verify required Aruba headers and payloads were sent
+        avail_call = respx.calls[-2].request
+        assert avail_call.headers["referer"] == "https://cart.aruba.it/Connectivity"
+        assert avail_call.headers["origin"] == "https://cart.aruba.it"
+        assert json.loads(avail_call.content) == {
+            "streetDescriptor": "STREET_DESC_TORINO",
+            "numberDescriptor": "NUM_DESC_2",
+        }
+        cat_call = respx.calls[-1].request
+        assert json.loads(cat_call.content) == {"ActivationAddressData": "ENC_ADDR_DATA_MI"}
+
+    @respx.mock
+    async def test_of_ftth_i1g_2500_1000(self) -> None:
+        _mock_5step_aruba(
+            respx,
+            cities=[
+                {
+                    "CityCode": "16246",
+                    "CityName": "ZOGNO",
+                    "CityNameDisplay": "ZOGNO (BG)",
+                }
+            ],
+            addresses=[
+                {
+                    "AddressCode": "ADDR_ZOGNO_RIPA",
+                    "AddressName": "VIA RIPA",
+                    "Descriptor": "STREET_DESC_RIPA",
+                }
+            ],
+            house_numbers=[
+                {
+                    "HouseNumberCode": "380100016217155",
+                    "HouseNumberName": "1",
+                    "IsExactMatch": True,
+                    "IsRealAddress": True,
+                    "Descriptor": "NUM_DESC_1",
+                }
+            ],
+            availability={
+                "IsAvailable": True,
+                "TechnologyCode": "FTTH",
+                "AddressData": "ENC_ADDR_RIPA",
+                "IsOnPianetaFibra": False,
+            },
+            catalog={
+                "PlanConfigurations": [
+                    {
+                        "FiberService": {
+                            "AvailabilityAreaCode": "I1G",
+                            "ProviderCode": "OF",
+                            "TechnologyCode": "FTTH",
+                            "TechnologyVariantCode": "OF_FTTH_I1G",
+                            "SpeedSpecification": {
+                                "MaxStandardDownload": 2500,
+                                "MaxStandardUpload": 1000,
+                                "MaxOptionalDownload": None,
+                                "EstimatedDownload": None,
+                                "EstimatedUpload": None,
+                            },
+                        },
+                        "AvailableAddons": [],
+                    }
+                ]
+            },
+        )
+
+        client = ArubaClient()
+        result = await client.check_address(ZOGNO, "Via Ripa", "1")
+
+        assert result.status == "ok"
+        assert result.ftth_status == "available"
+        assert result.best_technology == "FTTH"
+        assert result.wholesalers == ["Open Fiber"]
+        assert result.max_download_mbps == 2500.0
+        assert result.max_upload_mbps == 1000.0
+        assert result.egon_id == "380100016217155"
+        assert result.details["availability_area_code"] == "I1G"
+        assert result.details["technology_variant_code"] == "OF_FTTH_I1G"
+
+    @respx.mock
+    async def test_fw_ftth_canonicalizes_to_fibercop(self) -> None:
+        _mock_5step_aruba(
+            respx,
+            cities=[
+                {
+                    "CityCode": "58091",
+                    "CityName": "ROMA",
+                    "CityNameDisplay": "ROMA (RM)",
+                }
+            ],
+            addresses=[
+                {
+                    "AddressCode": "ADDR_RM_CORSO",
+                    "AddressName": "VIA DEL CORSO",
+                    "Descriptor": "STREET_DESC_CORSO",
+                }
+            ],
+            house_numbers=[
+                {
+                    "HouseNumberCode": "380100011551849",
+                    "HouseNumberName": "100",
+                    "IsExactMatch": True,
+                    "IsRealAddress": True,
+                    "Descriptor": "NUM_DESC_100",
+                }
+            ],
+            availability={
+                "IsAvailable": True,
+                "TechnologyCode": "FTTH",
+                "AddressData": "ENC_ADDR_ROMA",
+                "IsOnPianetaFibra": False,
+            },
+            catalog={
+                "PlanConfigurations": [
+                    {
+                        "FiberService": {
+                            "AvailabilityAreaCode": "AB",
+                            "ProviderCode": "FW",
+                            "TechnologyCode": "FTTH",
+                            "TechnologyVariantCode": "FW_FTTH",
+                            "SpeedSpecification": {
+                                "MaxStandardDownload": 2500,
+                                "MaxStandardUpload": 1000,
+                                "MaxOptionalDownload": 0,
+                                "EstimatedDownload": None,
+                                "EstimatedUpload": None,
+                            },
+                        },
+                        "AvailableAddons": [],
+                    }
+                ]
+            },
+        )
+
+        client = ArubaClient()
+        result = await client.check_address(ROMA, "Via del Corso", "100")
+
+        assert result.status == "ok"
+        assert result.ftth_status == "available"
+        assert result.best_technology == "FTTH"
+        assert result.wholesalers == ["FiberCop"]
+        assert result.max_download_mbps == 2500.0
+        assert result.max_upload_mbps == 1000.0
+        assert result.egon_id == "380100011551849"
+        assert result.details["provider_code"] == "FW"
+        assert result.details["technology_variant_code"] == "FW_FTTH"
+
+    @respx.mock
+    async def test_fw_vula_evdsl_fttc_with_estimated_speeds(self) -> None:
+        _mock_5step_aruba(
+            respx,
+            cities=[
+                {
+                    "CityCode": "16246",
+                    "CityName": "ZOGNO",
+                    "CityNameDisplay": "ZOGNO (BG)",
+                }
+            ],
+            addresses=[
+                {
+                    "AddressCode": "ADDR_ZOGNO_ROMA",
+                    "AddressName": "VIA ROMA",
+                    "Descriptor": "STREET_DESC_ROMA",
+                }
+            ],
+            house_numbers=[
+                {
+                    "HouseNumberCode": "380100034970353",
+                    "HouseNumberName": "1",
+                    "IsExactMatch": True,
+                    "IsRealAddress": True,
+                    "Descriptor": "NUM_DESC_1",
+                }
+            ],
+            availability={
+                "IsAvailable": True,
+                "TechnologyCode": "FTTC",
+                "AddressData": "ENC_ADDR_ZOGNO_FTTC",
+                "IsOnPianetaFibra": False,
+            },
+            catalog={
+                "PlanConfigurations": [
+                    {
+                        "FiberService": {
+                            "AvailabilityAreaCode": "AB",
+                            "ProviderCode": "FW",
+                            "TechnologyCode": "FTTC",
+                            "TechnologyVariantCode": "FW_VULA_EVDSL",
+                            "SpeedSpecification": {
+                                "MaxStandardDownload": 200,
+                                "MaxStandardUpload": 20,
+                                "MaxOptionalDownload": None,
+                                "EstimatedDownload": 134.11,
+                                "EstimatedUpload": 20.0,
+                            },
+                        },
+                        "AvailableAddons": [],
+                    }
+                ]
+            },
+        )
+
+        client = ArubaClient()
+        result = await client.check_address(ZOGNO, "Via Roma", "1")
+
+        assert result.status == "ok"
+        assert result.ftth_status == "unavailable"
+        assert result.best_technology == "FTTC"
+        assert result.wholesalers == []
+        assert result.max_download_mbps == 200.0
+        assert result.max_upload_mbps == 20.0
+        assert result.estimated_download_mbps == pytest.approx(134.11)
+        assert result.estimated_upload_mbps == pytest.approx(20.0)
+        assert result.egon_id == "380100034970353"
+
+    @respx.mock
+    async def test_is_available_false_skips_catalog(self) -> None:
+        _mock_5step_aruba(
+            respx,
+            cities=[
+                {
+                    "CityCode": "16246",
+                    "CityName": "ZOGNO",
+                    "CityNameDisplay": "ZOGNO (BG)",
+                }
+            ],
+            addresses=[
+                {
+                    "AddressCode": "ADDR_ZOGNO_MONTE",
+                    "AddressName": "VIA MONTE",
+                    "Descriptor": "STREET_DESC_MONTE",
+                }
+            ],
+            house_numbers=[
+                {
+                    "HouseNumberCode": "380100099999999",
+                    "HouseNumberName": "99",
+                    "IsExactMatch": True,
+                    "IsRealAddress": True,
+                    "Descriptor": "NUM_DESC_99",
+                }
+            ],
+            availability={
+                "IsAvailable": False,
+                "TechnologyCode": None,
+                "AddressData": None,
+                "IsOnPianetaFibra": False,
+            },
+            catalog=None,
+        )
+        catalog_route = respx.post(f"{ARUBA_API_BASE}/GetCatalog").mock(
+            return_value=httpx.Response(500)
+        )
+
+        client = ArubaClient()
+        result = await client.check_address(ZOGNO, "Via Monte", "99")
+
+        assert result.status == "ok"
+        assert result.ftth_status == "unavailable"
+        assert result.best_technology == "NONE"
+        assert result.wholesalers == []
+        assert result.max_download_mbps is None
+        assert result.max_upload_mbps is None
+        assert result.egon_id == "380100099999999"
+        assert not catalog_route.called
+
+
+class TestArubaMatchingAndSafety:
+    @respx.mock
+    async def test_sardegna_sigla_fallback_accepts_historic_ss_and_rejects_wrong_region(
+        self,
+    ) -> None:
+        # Aruba still displays OLBIA (SS) while 2026 ISTAT has OLBIA (OT)
+        _mock_5step_aruba(
+            respx,
+            cities=[
+                {
+                    "CityCode": "90047",
+                    "CityName": "OLBIA",
+                    "CityNameDisplay": "OLBIA (SS)",
+                },
+                {
+                    "CityCode": "99999",
+                    "CityName": "OLBIA",
+                    "CityNameDisplay": "OLBIA (MI)",
+                },
+            ],
+            addresses=[
+                {
+                    "AddressCode": "ADDR_OLBIA_UMBERTO",
+                    "AddressName": "CORSO UMBERTO",
+                    "Descriptor": "STREET_DESC_UMBERTO",
+                }
+            ],
+            house_numbers=[
+                {
+                    "HouseNumberCode": "380100055555555",
+                    "HouseNumberName": "10",
+                    "IsExactMatch": True,
+                    "IsRealAddress": True,
+                    "Descriptor": "NUM_DESC_10",
+                }
+            ],
+            availability={
+                "IsAvailable": True,
+                "TechnologyCode": "FTTH",
+                "AddressData": "ENC_OLBIA",
+                "IsOnPianetaFibra": False,
+            },
+            catalog={
+                "PlanConfigurations": [
+                    {
+                        "FiberService": {
+                            "AvailabilityAreaCode": "AB",
+                            "ProviderCode": "OF",
+                            "TechnologyCode": "FTTH",
+                            "TechnologyVariantCode": "OF_FTTH_AB",
+                            "SpeedSpecification": {
+                                "MaxStandardDownload": 2500,
+                                "MaxStandardUpload": 1000,
+                                "MaxOptionalDownload": None,
+                            },
+                        }
+                    }
+                ]
+            },
+        )
+
+        client = ArubaClient()
+        result = await client.check_address(OLBIA_2026, "Corso Umberto", "10")
+
+        assert result.status == "ok"
+        assert result.ftth_status == "available"
+        assert result.wholesalers == ["Open Fiber"]
+        assert result.egon_id == "380100055555555"
+
+    @respx.mock
+    async def test_wrong_region_homonym_rejected(self) -> None:
+        respx.get(ARUBA_INIT_URL).mock(return_value=httpx.Response(200, text="ok"))
+        respx.get(f"{ARUBA_API_BASE}/GetCities").mock(
+            return_value=httpx.Response(
+                200,
+                json=[
+                    {
+                        "CityCode": "75096",
+                        "CityName": "CASTRO",
+                        "CityNameDisplay": "CASTRO (LE)",
+                    }
+                ],
+            )
+        )
+
+        client = ArubaClient()
+        result = await client.check_address(CASTRO_BG, "Via Roma", "1")
+
+        assert result.status == "not_found"
+        assert result.ftth_status == "unknown"
+        assert result.best_technology == "UNKNOWN"
+
+    @respx.mock
+    async def test_exact_3tuple_civic_color_rejection_10_rosso_vs_10(self) -> None:
+        respx.get(ARUBA_INIT_URL).mock(return_value=httpx.Response(200, text="ok"))
+        respx.get(f"{ARUBA_API_BASE}/GetCities").mock(
+            return_value=httpx.Response(
+                200,
+                json=[
+                    {
+                        "CityCode": "15146",
+                        "CityName": "MILANO",
+                        "CityNameDisplay": "MILANO (MI)",
+                    }
+                ],
+            )
+        )
+        respx.get(f"{ARUBA_API_BASE}/GetAddresses").mock(
+            return_value=httpx.Response(
+                200,
+                json=[
+                    {
+                        "AddressCode": "ADDR_1",
+                        "AddressName": "VIA TORINO",
+                        "Descriptor": "STREET_DESC_1",
+                    }
+                ],
+            )
+        )
+        # Upstream returns plain "10" and "10/A", NEVER "10/R" / "10 rosso"
+        respx.get(f"{ARUBA_API_BASE}/GetHouseNumbers").mock(
+            return_value=httpx.Response(
+                200,
+                json=[
+                    {
+                        "HouseNumberCode": "380100000000010",
+                        "HouseNumberName": "10",
+                        "IsExactMatch": True,
+                        "IsRealAddress": True,
+                        "Descriptor": "NUM_10",
+                    },
+                    {
+                        "HouseNumberCode": "380100000000011",
+                        "HouseNumberName": "10/A",
+                        "IsExactMatch": False,
+                        "IsRealAddress": True,
+                        "Descriptor": "NUM_10A",
+                    },
+                ],
+            )
+        )
+        avail_route = respx.post(f"{ARUBA_API_BASE}/GetAddressNumberAvailability").mock(
+            return_value=httpx.Response(200, json={"IsAvailable": True})
+        )
+
+        client = ArubaClient()
+        result = await client.check_address(MILANO, "Via Torino", "10 rosso")
+
+        assert result.status == "not_found"
+        assert result.ftth_status == "unknown"
+        assert result.best_technology == "UNKNOWN"
+        assert result.egon_id is None
+        assert not avail_route.called
+
+    @respx.mock
+    async def test_civic_color_10_rosso_matches_upstream_10_slash_r(self) -> None:
+        _mock_5step_aruba(
+            respx,
+            cities=[
+                {
+                    "CityCode": "15146",
+                    "CityName": "MILANO",
+                    "CityNameDisplay": "MILANO (MI)",
+                }
+            ],
+            addresses=[
+                {
+                    "AddressCode": "ADDR_1",
+                    "AddressName": "VIA TORINO",
+                    "Descriptor": "STREET_DESC_1",
+                }
+            ],
+            house_numbers=[
+                {
+                    "HouseNumberCode": "380100000000010",
+                    "HouseNumberName": "10",
+                    "IsExactMatch": False,
+                    "IsRealAddress": True,
+                    "Descriptor": "NUM_10",
+                },
+                {
+                    "HouseNumberCode": "380100000000019",
+                    "HouseNumberName": "10/R",
+                    "IsExactMatch": True,
+                    "IsRealAddress": True,
+                    "Descriptor": "NUM_10R",
+                },
+            ],
+            availability={
+                "IsAvailable": True,
+                "TechnologyCode": "FTTH",
+                "AddressData": "ENC_10R",
+            },
+            catalog={
+                "PlanConfigurations": [
+                    {
+                        "FiberService": {
+                            "AvailabilityAreaCode": "AB",
+                            "ProviderCode": "OF",
+                            "TechnologyCode": "FTTH",
+                            "TechnologyVariantCode": "OF_FTTH_AB",
+                            "SpeedSpecification": {
+                                "MaxStandardDownload": 2500,
+                                "MaxStandardUpload": 1000,
+                            },
+                        }
+                    }
+                ]
+            },
+        )
+
+        client = ArubaClient()
+        result = await client.check_address(MILANO, "Via Torino", "10 rosso")
+        assert result.status == "ok"
+        assert result.egon_id == "380100000000019"
+
+    async def test_concurrent_isolated_cookie_jars_zero_cross_contamination(self) -> None:
+        """Two concurrent lookups must get separate cookies and never see each other's cookie."""
+        init_counter = 0
+        observed_cookies: dict[str, set[str]] = {}
+        init_barrier = asyncio.Event()
+
+        async def handler(request: httpx.Request) -> httpx.Response:
+            nonlocal init_counter
+            path = request.url.path
+            if path == "/Connectivity":
+                init_counter += 1
+                cookie_val = f"session_{init_counter}"
+                if init_counter == 2:
+                    init_barrier.set()
+                else:
+                    # Wait briefly so both sessions overlap in flight simultaneously
+                    await asyncio.wait_for(init_barrier.wait(), timeout=2.0)
+                return httpx.Response(
+                    200,
+                    text="ok",
+                    headers={"Set-Cookie": f"cookiesession1={cookie_val}; Path=/"},
+                )
+
+            cookie_header = request.headers.get("cookie", "")
+            if path.endswith("/GetCities"):
+                term = request.url.params["term"]
+                observed_cookies.setdefault(term, set()).add(cookie_header)
+                if term == "Milano":
+                    return httpx.Response(
+                        200,
+                        json=[
+                            {
+                                "CityCode": "15146",
+                                "CityName": "MILANO",
+                                "CityNameDisplay": "MILANO (MI)",
+                            }
+                        ],
+                    )
+                return httpx.Response(
+                    200,
+                    json=[
+                        {
+                            "CityCode": "58091",
+                            "CityName": "ROMA",
+                            "CityNameDisplay": "ROMA (RM)",
+                        }
+                    ],
+                )
+            if path.endswith("/GetAddresses"):
+                city_code = request.url.params["cityCode"]
+                key = "Milano" if city_code == "15146" else "Roma"
+                observed_cookies[key].add(cookie_header)
+                street_name = "VIA TORINO" if key == "Milano" else "VIA DEL CORSO"
+                return httpx.Response(
+                    200,
+                    json=[
+                        {
+                            "AddressCode": f"ADDR_{city_code}",
+                            "AddressName": street_name,
+                            "Descriptor": f"SD_{city_code}",
+                        }
+                    ],
+                )
+            if path.endswith("/GetHouseNumbers"):
+                addr_code = request.url.params["addressCode"]
+                key = "Milano" if addr_code.endswith("15146") else "Roma"
+                observed_cookies[key].add(cookie_header)
+                num = "2" if key == "Milano" else "100"
+                return httpx.Response(
+                    200,
+                    json=[
+                        {
+                            "HouseNumberCode": f"EGON_{key}",
+                            "HouseNumberName": num,
+                            "IsExactMatch": True,
+                            "IsRealAddress": True,
+                            "Descriptor": f"ND_{key}",
+                        }
+                    ],
+                )
+            if path.endswith("/GetAddressNumberAvailability"):
+                body = json.loads(request.content)
+                key = "Milano" if body["streetDescriptor"].endswith("15146") else "Roma"
+                observed_cookies[key].add(cookie_header)
+                return httpx.Response(
+                    200,
+                    json={"IsAvailable": False, "TechnologyCode": None},
+                )
+            raise AssertionError(f"Unexpected path: {path}")
+
+        transport = httpx.MockTransport(handler)
+
+        @asynccontextmanager
+        async def factory(*, timeout: float = 15.0) -> AsyncIterator[httpx.AsyncClient]:
+            client = httpx.AsyncClient(
+                transport=transport,
+                cookies=httpx.Cookies(),
+                timeout=timeout,
+            )
+            try:
+                yield client
+            finally:
+                await client.aclose()
+
+        aruba = ArubaClient(
+            semaphore=asyncio.Semaphore(2),
+            timeout=5.0,
+            client_factory=factory,
+        )
+        res_mi, res_rm = await asyncio.gather(
+            aruba.check_address(MILANO, "Via Torino", "2"),
+            aruba.check_address(ROMA, "Via del Corso", "100"),
+        )
+
+        assert res_mi.status == "ok"
+        assert res_rm.status == "ok"
+        assert len(observed_cookies["Milano"]) == 1
+        assert len(observed_cookies["Roma"]) == 1
+        cookie_mi = next(iter(observed_cookies["Milano"]))
+        cookie_rm = next(iter(observed_cookies["Roma"]))
+        assert "cookiesession1=session_" in cookie_mi
+        assert "cookiesession1=session_" in cookie_rm
+        assert cookie_mi != cookie_rm
+
+    async def test_semaphore_timeout_prevents_indefinite_queueing(self) -> None:
+        sem = asyncio.Semaphore(1)
+        await sem.acquire()  # Hold the single permit indefinitely
+
+        factory_called = False
+
+        @asynccontextmanager
+        async def failing_factory(*, timeout: float = 15.0) -> AsyncIterator[httpx.AsyncClient]:
+            nonlocal factory_called
+            factory_called = True
+            async with httpx.AsyncClient() as c:
+                yield c
+
+        aruba = ArubaClient(
+            semaphore=sem,
+            timeout=0.05,
+            client_factory=failing_factory,
+        )
+        result = await aruba.check_address(MILANO, "Via Torino", "2")
+
+        assert result.status == "error"
+        assert result.ftth_status == "unknown"
+        assert result.best_technology == "UNKNOWN"
+        assert result.error is not None
+        assert "timed out" in result.error.lower()
+        assert not factory_called
+        sem.release()
+
+
+class TestArubaErrorsAndCaching:
+    @respx.mock
+    @pytest.mark.parametrize("status_code", [403, 500])
+    async def test_http_error_isolated_and_never_cached(self, status_code: int) -> None:
+        respx.get(ARUBA_INIT_URL).mock(return_value=httpx.Response(status_code))
+        cache: TTLLRUCache[tuple[str, str, CivicKey], CivicSourceResult] = TTLLRUCache()
+        client = ArubaClient(civic_cache=cache)
+
+        result = await client.check_address(MILANO, "Via Torino", "2")
+
+        assert result.status == "error"
+        assert result.ftth_status == "unknown"
+        assert result.best_technology == "UNKNOWN"
+        assert result.error is not None
+        assert str(status_code) in result.error
+        assert len(cache) == 0
+
+    @respx.mock
+    async def test_network_timeout_isolated_and_never_cached(self) -> None:
+        respx.get(ARUBA_INIT_URL).mock(side_effect=httpx.ReadTimeout("timed out"))
+        cache: TTLLRUCache[tuple[str, str, CivicKey], CivicSourceResult] = TTLLRUCache()
+        client = ArubaClient(civic_cache=cache)
+
+        result = await client.check_address(MILANO, "Via Torino", "2")
+
+        assert result.status == "error"
+        assert result.ftth_status == "unknown"
+        assert result.best_technology == "UNKNOWN"
+        assert result.error is not None
+        assert len(cache) == 0
+
+    @respx.mock
+    async def test_ok_and_not_found_are_cached(self) -> None:
+        init_route = respx.get(ARUBA_INIT_URL).mock(return_value=httpx.Response(200, text="ok"))
+        respx.get(f"{ARUBA_API_BASE}/GetCities").mock(return_value=httpx.Response(200, json=[]))
+
+        cache: TTLLRUCache[tuple[str, str, CivicKey], CivicSourceResult] = TTLLRUCache()
+        client = ArubaClient(civic_cache=cache)
+
+        r1 = await client.check_address(MILANO, "Via Torino", "2")
+        r2 = await client.check_address(MILANO, "Via Torino", "2")
+
+        assert r1.status == "not_found"
+        assert r2 == r1
+        assert init_route.call_count == 1
+        assert len(cache) == 1
+
+    @respx.mock
+    async def test_invalid_json_200_isolated_and_not_cached(self) -> None:
+        respx.get(ARUBA_INIT_URL).mock(return_value=httpx.Response(200, text="ok"))
+        respx.get(f"{ARUBA_API_BASE}/GetCities").mock(
+            return_value=httpx.Response(200, text="<html>Unexpected HTML</html>")
+        )
+        cache: TTLLRUCache[tuple[str, str, CivicKey], CivicSourceResult] = TTLLRUCache()
+        client = ArubaClient(civic_cache=cache)
+
+        result = await client.check_address(MILANO, "Via Torino", "2")
+
+        assert result.status == "error"
+        assert result.ftth_status == "unknown"
+        assert result.best_technology == "UNKNOWN"
+        assert result.error is not None
+        assert len(cache) == 0
+
+    @respx.mock
+    async def test_street_mismatch_same_dug_is_rejected(self) -> None:
+        respx.get(ARUBA_INIT_URL).mock(return_value=httpx.Response(200, text="ok"))
+        respx.get(f"{ARUBA_API_BASE}/GetCities").mock(
+            return_value=httpx.Response(
+                200,
+                json=[
+                    {
+                        "CityCode": "15146",
+                        "CityName": "MILANO",
+                        "CityNameDisplay": "MILANO (MI)",
+                    }
+                ],
+            )
+        )
+        respx.get(f"{ARUBA_API_BASE}/GetAddresses").mock(
+            return_value=httpx.Response(
+                200,
+                json=[
+                    {
+                        "AddressCode": "ADDR_OTHER",
+                        "AddressName": "VIA MILANO",
+                        "Descriptor": "STREET_DESC_OTHER",
+                    }
+                ],
+            )
+        )
+
+        client = ArubaClient()
+        result = await client.check_address(MILANO, "Via Roma", "1")
+
+        assert result.status == "not_found"
+        assert result.ftth_status == "unknown"
+
+    @respx.mock
+    async def test_xgspon_addon_code_alone_selects_10g_2500_profile(self) -> None:
+        _mock_5step_aruba(
+            respx,
+            cities=[
+                {
+                    "CityCode": "15146",
+                    "CityName": "MILANO",
+                    "CityNameDisplay": "MILANO (MI)",
+                }
+            ],
+            addresses=[
+                {
+                    "AddressCode": "ADDR_1",
+                    "AddressName": "VIA TORINO",
+                    "Descriptor": "SD_1",
+                }
+            ],
+            house_numbers=[
+                {
+                    "HouseNumberCode": "380100004404475",
+                    "HouseNumberName": "2",
+                    "IsExactMatch": True,
+                    "IsRealAddress": True,
+                    "Descriptor": "ND_2",
+                }
+            ],
+            availability={
+                "IsAvailable": True,
+                "TechnologyCode": "FTTH",
+                "AddressData": "ENC_MI",
+            },
+            catalog={
+                "PlanConfigurations": [
+                    {
+                        "FiberService": {
+                            "AvailabilityAreaCode": "AB",
+                            "ProviderCode": "OF",
+                            "TechnologyCode": "FTTH",
+                            "TechnologyVariantCode": "OF_FTTH_AB_XGSPON",
+                            "SpeedSpecification": {
+                                "MaxStandardDownload": 2500,
+                                "MaxStandardUpload": 1000,
+                                "MaxOptionalDownload": None,
+                            },
+                        },
+                        "AvailableAddons": ["FIBER_ADDON_DOWNLOAD10G_UP2500"],
+                    }
+                ]
+            },
+        )
+
+        client = ArubaClient()
+        result = await client.check_address(MILANO, "v. Torino", "2")
+        assert result.status == "ok"
+        assert result.max_download_mbps == 10000.0
+        assert result.max_upload_mbps == 2500.0
+
+    @respx.mock
+    async def test_live_speed_specification_value_unit_dicts(self) -> None:
+        """Regression: live Aruba SpeedSpecification returns {Value, Unit} dicts."""
+        _mock_5step_aruba(
+            respx,
+            cities=[
+                {
+                    "CityCode": "16246",
+                    "CityName": "ZOGNO",
+                    "CityNameDisplay": "ZOGNO (BG)",
+                }
+            ],
+            addresses=[
+                {
+                    "AddressCode": "ADDR_RIPA",
+                    "AddressName": "VIA RIPA",
+                    "Descriptor": "SD_RIPA",
+                }
+            ],
+            house_numbers=[
+                {
+                    "HouseNumberCode": "380100016217155",
+                    "HouseNumberName": "1",
+                    "IsExactMatch": True,
+                    "IsRealAddress": True,
+                    "Descriptor": "ND_1",
+                }
+            ],
+            availability={
+                "IsAvailable": True,
+                "TechnologyCode": "FTTH",
+                "AddressData": "ENC_ZOGNO",
+            },
+            catalog={
+                "PlanConfigurations": [
+                    {
+                        "FiberService": {
+                            "AvailabilityAreaCode": "I1G",
+                            "ProviderCode": "OF",
+                            "TechnologyCode": "FTTH",
+                            "TechnologyVariantCode": "OF_FTTH_I1G",
+                            "SpeedSpecification": {
+                                "MaxStandardDownload": {"Value": "2,5", "Unit": "Gbps"},
+                                "MaxStandardUpload": {"Value": "1", "Unit": "Gbps"},
+                                "MaxOptionalDownload": None,
+                                "MaxOptionalUpload": None,
+                                "EstimatedDownload": None,
+                                "EstimatedUpload": None,
+                            },
+                        },
+                        "AvailableAddons": [],
+                    }
+                ]
+            },
+        )
+
+        client = ArubaClient()
+        result = await client.check_address(ZOGNO, "Via Ripa", "1")
+        assert result.status == "ok"
+        assert result.ftth_status == "available"
+        assert result.max_download_mbps == 2500.0
+        assert result.max_upload_mbps == 1000.0
+        assert result.wholesalers == ["Open Fiber"]
+
+    @respx.mock
+    @pytest.mark.parametrize(
+        ("requested_street", "wrong_candidate"),
+        [
+            ("Strada Statale 16", "STRADA STATALE 18"),
+            ("Via San Marco", "VIA SAN PAOLO"),
+            ("Via del Corso", "VIA DEL CAMPO"),
+        ],
+    )
+    async def test_street_token_false_positives_rejected(
+        self,
+        requested_street: str,
+        wrong_candidate: str,
+    ) -> None:
+        """CR-4: Aruba street selector must reject numeric and stop-particle collisions."""
+        respx.get(ARUBA_INIT_URL).mock(return_value=httpx.Response(200, text="ok"))
+        respx.get(f"{ARUBA_API_BASE}/GetCities").mock(
+            return_value=httpx.Response(
+                200,
+                json=[
+                    {
+                        "CityCode": "15146",
+                        "CityName": "MILANO",
+                        "CityNameDisplay": "MILANO (MI)",
+                    }
+                ],
+            )
+        )
+        respx.get(f"{ARUBA_API_BASE}/GetAddresses").mock(
+            return_value=httpx.Response(
+                200,
+                json=[
+                    {
+                        "AddressCode": "ADDR_WRONG",
+                        "AddressName": wrong_candidate,
+                        "Descriptor": "SD_WRONG",
+                    }
+                ],
+            )
+        )
+
+        client = ArubaClient()
+        result = await client.check_address(MILANO, requested_street, "10")
+        assert result.status == "not_found"
+        assert result.ftth_status == "unknown"
+
+    @respx.mock
+    @pytest.mark.parametrize("debug_val", ["1", "true", "YES"])
+    async def test_debug_env_flag_accepts_truthy_values(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+        debug_val: str,
+    ) -> None:
+        """CD-5: FIBRA_ITALIA_DEBUG recognizes 1/true/yes consistently."""
+        monkeypatch.setenv("FIBRA_ITALIA_DEBUG", debug_val)
+        respx.get(ARUBA_INIT_URL).mock(return_value=httpx.Response(503))
+
+        client = ArubaClient()
+        with caplog.at_level("WARNING"):
+            result = await client.check_address(MILANO, "Via Torino", "2")
+
+        assert result.status == "error"
+        assert any("Milano" in rec.message and "HTTP 503" in rec.message for rec in caplog.records)

@@ -1,0 +1,439 @@
+"""ISTAT Italian municipality anagrafica (.xlsx) repository adapter."""
+
+from __future__ import annotations
+
+import hashlib
+import io
+import logging
+import re
+import zipfile
+from typing import Any
+
+import httpx
+import openpyxl
+
+from fibra_italia_mcp.cache import DiskCache
+from fibra_italia_mcp.models import DisambiguationCandidate, MunicipalityRef
+from fibra_italia_mcp.normalization import (
+    SARDEGNA_PROV_SIGLE,
+    normalize_istat_code,
+    normalize_text,
+)
+from fibra_italia_mcp.sources import MAX_HTTP_BYTES, fetch_bytes_limited
+
+logger = logging.getLogger(__name__)
+
+ISTAT_XLSX_URL: str = (
+    "https://www.istat.it/storage/codici-unita-amministrative/Elenco-comuni-italiani.xlsx"
+)
+ISTAT_CACHE_KEY: str = "istat_elenco_comuni.xlsx"
+ISTAT_TTL_SECONDS: float = 7 * 24 * 3600.0
+MAX_XLSX_UNCOMPRESSED_BYTES: int = 25 * 1024 * 1024  # 25 MB zip-bomb cap
+MAX_XLSX_MEMBERS: int = 100
+
+_CADASTRAL_RE = re.compile(r"^[A-Za-z]\d{3}$")
+
+_SARDEGNA_HISTORIC_PROV_NAMES: frozenset[str] = frozenset(
+    {
+        "cagliari",
+        "carbonia iglesias",
+        "gallura nord est sardegna",
+        "medio campidano",
+        "nuoro",
+        "ogliastra",
+        "olbia tempio",
+        "oristano",
+        "sassari",
+        "sud sardegna",
+        "sulcis iglesiente",
+    }
+)
+
+_REQUIRED_COLUMNS: frozenset[str] = frozenset(
+    {
+        "codice_istat",
+        "comune",
+        "sigla_provincia",
+        "provincia",
+        "regione",
+        "codice_catastale",
+        "codice_regione",
+    }
+)
+
+
+_ZIP_READ_CHUNK_BYTES: int = 64 * 1024  # 64 KB streaming chunk size
+
+
+class ZipBombError(ValueError):
+    """Raised when an XLSX archive exceeds safe uncompressed size or member count limits."""
+
+
+def validate_xlsx_zip_bytes(
+    data: bytes,
+    *,
+    max_uncompressed_bytes: int = MAX_XLSX_UNCOMPRESSED_BYTES,
+    max_members: int = MAX_XLSX_MEMBERS,
+) -> None:
+    """Inspect ZIP central directory and stream member bytes to defeat zip bombs."""
+    try:
+        with zipfile.ZipFile(io.BytesIO(data)) as zf:
+            infos = zf.infolist()
+            if len(infos) > max_members:
+                raise ZipBombError(
+                    f"ISTAT XLSX archive has {len(infos)} member entries "
+                    f"(limit: {max_members})"
+                )
+            total_uncompressed = sum(info.file_size for info in infos)
+            if total_uncompressed > max_uncompressed_bytes:
+                raise ZipBombError(
+                    f"ISTAT XLSX uncompressed size {total_uncompressed} bytes "
+                    f"exceeds limit of {max_uncompressed_bytes} bytes"
+                )
+            actual_total = 0
+            for info in infos:
+                with zf.open(info, "r") as member:
+                    while True:
+                        chunk = member.read(_ZIP_READ_CHUNK_BYTES)
+                        if not chunk:
+                            break
+                        actual_total += len(chunk)
+                        if actual_total > max_uncompressed_bytes:
+                            raise ZipBombError(
+                                "ISTAT XLSX actual decompressed size exceeded "
+                                f"limit of {max_uncompressed_bytes} bytes"
+                            )
+    except zipfile.BadZipFile as exc:
+        raise ValueError(f"Invalid ISTAT XLSX archive: {exc}") from exc
+
+
+def _cell_to_str(value: Any) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, float) and value.is_integer():
+        return str(int(value))
+    return str(value).strip()
+
+
+def _map_header_row(row: tuple[Any, ...]) -> dict[str, int]:
+    """Map logical field names to column indices from a normalized header row."""
+    mapping: dict[str, int] = {}
+    for idx, cell in enumerate(row):
+        norm = normalize_text(_cell_to_str(cell))
+        if not norm:
+            continue
+        if norm == "codice comune formato alfanumerico":
+            mapping["codice_istat"] = idx
+        elif norm == "denominazione in italiano":
+            mapping["comune"] = idx
+        elif norm == "denominazione italiana e straniera":
+            mapping["bilingual_name"] = idx
+        elif norm == "sigla automobilistica":
+            mapping["sigla_provincia"] = idx
+        elif norm.startswith("denominazione dell unita territoriale sovracomunale"):
+            mapping["provincia"] = idx
+        elif norm == "denominazione regione":
+            mapping["regione"] = idx
+        elif norm == "codice catastale del comune":
+            mapping["codice_catastale"] = idx
+        elif norm == "codice regione":
+            mapping["codice_regione"] = idx
+    return mapping
+
+
+def _parse_istat_xlsx(
+    data: bytes,
+    *,
+    validate: bool = True,
+) -> tuple[list[MunicipalityRef], list[tuple[str, MunicipalityRef]]]:
+    """Parse validated ISTAT XLSX bytes into MunicipalityRef records and bilingual aliases."""
+    if validate:
+        validate_xlsx_zip_bytes(data)
+
+    wb = openpyxl.load_workbook(io.BytesIO(data), read_only=True, data_only=True)
+    try:
+        ws = wb.active
+        if ws is None:
+            raise ValueError("ISTAT XLSX workbook contains no active worksheet")
+
+        row_iter = ws.iter_rows(values_only=True)
+        col_map: dict[str, int] = {}
+        best_map: dict[str, int] = {}
+
+        for _ in range(5):
+            try:
+                candidate_row = next(row_iter)
+            except StopIteration:
+                break
+            mapped = _map_header_row(candidate_row)
+            if len(mapped) > len(best_map):
+                best_map = mapped
+            if _REQUIRED_COLUMNS.issubset(mapped):
+                col_map = mapped
+                break
+
+        if not _REQUIRED_COLUMNS.issubset(col_map):
+            missing = sorted(_REQUIRED_COLUMNS - set(best_map))
+            raise ValueError(f"Missing required ISTAT XLSX columns: {missing}")
+
+        municipalities: list[MunicipalityRef] = []
+        bilingual_entries: list[tuple[str, MunicipalityRef]] = []
+        bilingual_idx = col_map.get("bilingual_name")
+
+        for row in row_iter:
+            if not row:
+                continue
+            max_idx = max(col_map.values())
+            if len(row) <= max_idx:
+                row = tuple(row) + (None,) * (max_idx + 1 - len(row))
+
+            raw_istat = _cell_to_str(row[col_map["codice_istat"]])
+            comune = _cell_to_str(row[col_map["comune"]])
+            if not raw_istat or not comune:
+                continue
+
+            try:
+                codice_istat = normalize_istat_code(raw_istat)
+            except ValueError:
+                continue
+
+            raw_reg_code = _cell_to_str(row[col_map["codice_regione"]])
+            codice_regione = (
+                raw_reg_code.zfill(2)
+                if raw_reg_code.isdigit() and len(raw_reg_code) <= 2
+                else raw_reg_code
+            )
+
+            ref = MunicipalityRef(
+                codice_istat=codice_istat,
+                comune=comune,
+                provincia=_cell_to_str(row[col_map["provincia"]]),
+                sigla_provincia=_cell_to_str(row[col_map["sigla_provincia"]]).upper(),
+                regione=_cell_to_str(row[col_map["regione"]]),
+                codice_regione=codice_regione,
+                codice_catastale=_cell_to_str(row[col_map["codice_catastale"]]).upper(),
+            )
+            municipalities.append(ref)
+
+            if bilingual_idx is not None:
+                bilingual_raw = _cell_to_str(row[bilingual_idx])
+                if bilingual_raw:
+                    bilingual_entries.append((bilingual_raw, ref))
+
+        if not municipalities:
+            raise ValueError("ISTAT XLSX workbook contains no valid municipality rows")
+
+        return municipalities, bilingual_entries
+    finally:
+        wb.close()
+
+
+def _regions_match(a: str, b: str) -> bool:
+    na = normalize_text(a)
+    nb = normalize_text(b)
+    if not na or not nb:
+        return False
+    return na == nb or na.startswith(nb) or nb.startswith(na)
+
+
+def _to_candidate(ref: MunicipalityRef) -> DisambiguationCandidate:
+    return DisambiguationCandidate(
+        comune=ref.comune,
+        provincia=ref.provincia,
+        sigla_provincia=ref.sigla_provincia,
+        regione=ref.regione,
+        codice_istat=ref.codice_istat,
+        codice_catastale=ref.codice_catastale,
+    )
+
+
+class IstatRepository:
+    """Loads, caches, indexes, and resolves Italian municipalities from ISTAT XLSX."""
+
+    def __init__(self, client: httpx.AsyncClient, cache: DiskCache) -> None:
+        self._client = client
+        self._cache = cache
+        self._loaded_digest: bytes | None = None
+        self._by_istat: dict[str, MunicipalityRef] = {}
+        self._by_catastale: dict[str, MunicipalityRef] = {}
+        self._by_name: dict[str, list[MunicipalityRef]] = {}
+        self._by_bilingual: dict[str, list[MunicipalityRef]] = {}
+
+    async def _fetch_raw_xlsx(self) -> bytes:
+        raw = await fetch_bytes_limited(
+            self._client,
+            "GET",
+            ISTAT_XLSX_URL,
+            max_bytes=MAX_HTTP_BYTES,
+        )
+        # Validate archive safety and workbook schema before DiskCache persists bytes
+        validate_xlsx_zip_bytes(raw)
+        _parse_istat_xlsx(raw, validate=False)
+        return raw
+
+    def _rebuild_index(self, data: bytes) -> None:
+        municipalities, bilingual_entries = _parse_istat_xlsx(data)
+
+        by_istat: dict[str, MunicipalityRef] = {}
+        by_catastale: dict[str, MunicipalityRef] = {}
+        by_name: dict[str, list[MunicipalityRef]] = {}
+        by_bilingual: dict[str, list[MunicipalityRef]] = {}
+
+        for ref in municipalities:
+            by_istat[ref.codice_istat] = ref
+            if ref.codice_catastale:
+                by_catastale[ref.codice_catastale] = ref
+            norm_name = normalize_text(ref.comune)
+            if norm_name:
+                by_name.setdefault(norm_name, []).append(ref)
+
+        for bilingual_raw, ref in bilingual_entries:
+            full_norm = normalize_text(bilingual_raw)
+            if full_norm:
+                entries = by_bilingual.setdefault(full_norm, [])
+                if ref not in entries:
+                    entries.append(ref)
+            if "/" in bilingual_raw:
+                for part in bilingual_raw.split("/"):
+                    part_norm = normalize_text(part)
+                    if part_norm:
+                        entries = by_bilingual.setdefault(part_norm, [])
+                        if ref not in entries:
+                            entries.append(ref)
+
+        self._by_istat = by_istat
+        self._by_catastale = by_catastale
+        self._by_name = by_name
+        self._by_bilingual = by_bilingual
+        self._loaded_digest = hashlib.sha256(data).digest()
+
+    async def ensure_loaded(self) -> list[str]:
+        """Ensure the ISTAT index is loaded and return any staleness caveats."""
+        raw_bytes, is_stale, stale_age = await self._cache.get_or_fetch(
+            ISTAT_CACHE_KEY,
+            ISTAT_TTL_SECONDS,
+            self._fetch_raw_xlsx,
+        )
+        digest = hashlib.sha256(raw_bytes).digest()
+        if self._loaded_digest != digest:
+            self._rebuild_index(raw_bytes)
+
+        caveats: list[str] = []
+        if is_stale:
+            caveats.append(
+                f"ISTAT municipality dataset served from stale cache (age: {int(stale_age)}s)."
+            )
+        return caveats
+
+    async def get_by_istat(self, code: str | int) -> MunicipalityRef | None:
+        """Look up a municipality directly by its 4-to-6 digit ISTAT code."""
+        await self.ensure_loaded()
+        try:
+            normalized = normalize_istat_code(code)
+        except ValueError:
+            return None
+        return self._by_istat.get(normalized)
+
+    async def resolve_by_name_and_region(
+        self,
+        name: str,
+        regione: str,
+    ) -> MunicipalityRef | None:
+        """Resolve a municipality uniquely by Italian/bilingual name and region."""
+        await self.ensure_loaded()
+        norm_name = normalize_text(name)
+        if not norm_name or not regione.strip():
+            return None
+
+        candidates = self._by_name.get(norm_name) or self._by_bilingual.get(norm_name) or []
+        matches = [c for c in candidates if _regions_match(c.regione, regione)]
+        if len(matches) == 1:
+            return matches[0]
+        return None
+
+    async def resolve_municipality(
+        self,
+        comune: str,
+        provincia: str | None = None,
+    ) -> tuple[MunicipalityRef | None, list[DisambiguationCandidate], list[str]]:
+        """Resolve a municipality query by name, ISTAT code, or cadastral code."""
+        caveats = await self.ensure_loaded()
+        raw = comune.strip()
+        if not raw:
+            return None, [], caveats
+
+        # 1. Numeric 4-6 digit ISTAT code
+        if raw.isdigit() and 4 <= len(raw) <= 6:
+            ref = self._by_istat.get(normalize_istat_code(raw))
+            return ref, [], caveats
+
+        # 2. 4-character Italian cadastral code (e.g. F205)
+        if _CADASTRAL_RE.fullmatch(raw):
+            ref = self._by_catastale.get(raw.upper())
+            return ref, [], caveats
+
+        # 3. Exact normalized Italian name with bilingual fallback
+        norm_name = normalize_text(raw)
+        candidates = self._by_name.get(norm_name) or self._by_bilingual.get(norm_name) or []
+        if not candidates:
+            caveats.append(
+                f"Municipality '{raw}' was not found in ISTAT anagrafica. "
+                "If this is a frazione or locality, pass the parent administrative comune name."
+            )
+            return None, [], caveats
+
+        if provincia is not None and provincia.strip():
+            prov_raw = provincia.strip()
+            prov_upper = prov_raw.upper()
+            prov_norm = normalize_text(prov_raw)
+
+            strict_matches = [
+                c
+                for c in candidates
+                if c.sigla_provincia.upper() == prov_upper
+                or normalize_text(c.provincia) == prov_norm
+            ]
+            if strict_matches:
+                filtered = strict_matches
+            elif prov_upper in SARDEGNA_PROV_SIGLE or prov_norm in _SARDEGNA_HISTORIC_PROV_NAMES:
+                sardegna_matches = [
+                    c
+                    for c in candidates
+                    if normalize_text(c.regione) == "sardegna"
+                    and c.sigla_provincia.upper() in SARDEGNA_PROV_SIGLE
+                ]
+                filtered = sardegna_matches
+                if filtered:
+                    caveats.append(
+                        f"Matched provincia '{prov_raw}' to 2026 Sardegna province sigla "
+                        f"'{filtered[0].sigla_provincia}' under Sardegna province reform."
+                    )
+            else:
+                filtered = []
+
+            if not filtered:
+                caveats.append(
+                    f"No municipality named '{raw}' matched provincia '{prov_raw}'."
+                )
+                return None, [], caveats
+            if len(filtered) == 1:
+                return filtered[0], [], caveats
+            return None, [_to_candidate(c) for c in filtered], caveats
+
+        if len(candidates) == 1:
+            return candidates[0], [], caveats
+
+        # Never silently pick one homonym
+        return None, [_to_candidate(c) for c in candidates], caveats
+
+
+__all__ = [
+    "ISTAT_CACHE_KEY",
+    "ISTAT_TTL_SECONDS",
+    "ISTAT_XLSX_URL",
+    "MAX_XLSX_MEMBERS",
+    "MAX_XLSX_UNCOMPRESSED_BYTES",
+    "IstatRepository",
+    "ZipBombError",
+    "validate_xlsx_zip_bytes",
+]
